@@ -26,6 +26,33 @@ def _fmt_ts(seconds: float) -> str:
     return f"{h}:{m:02d}:{sec:02d}" if h > 0 else f"{m:02d}:{sec:02d}"
 
 
+# If a grabbed frame is blank, try again this many seconds later (in order).
+_BLANK_RETRY_OFFSETS = (1.0, 2.0, 3.0)
+
+
+def _is_blank(path: str) -> bool:
+    """True if an image is essentially one flat colour (solid black/white fade)."""
+    try:
+        from PIL import Image, ImageStat
+        with Image.open(path) as im:
+            stat = ImageStat.Stat(im.convert("L").resize((64, 64)))
+        mean, spread = stat.mean[0], stat.stddev[0]
+        return spread < 6 and (mean < 20 or mean > 235)
+    except Exception:  # noqa: BLE001 - unreadable → treat as usable, don't loop
+        return False
+
+
+def _image_height_mm(path: str, width_mm: float) -> float:
+    """Height an image will occupy when drawn `width_mm` wide (0 if unreadable)."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            w, h = im.size
+        return width_mm * h / w if w else 0.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _dedupe_and_cap(timestamps: list, max_frames: int = 40) -> list:
     """
     Sort timestamps, collapse any within 1.0s of the previously kept one, then
@@ -53,16 +80,34 @@ def extract_frames(video_path: str, timestamps: list, out_dir: str, max_frames: 
     wanted = _dedupe_and_cap(timestamps, max_frames)
     if len(timestamps) > len(wanted):
         print(f"[Notes] {len(timestamps)} visual moments → {len(wanted)} frames (deduped/capped)")
+
+    def grab(seek: float, path: str) -> bool:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", str(seek), "-i", video_path,
+             "-frames:v", "1", "-q:v", "3", path],
+            capture_output=True, timeout=30,
+        )
+        return os.path.exists(path) and os.path.getsize(path) > 0
+
     for i, t in enumerate(wanted):
-        out_path = os.path.join(out_dir, f"frame_{i:03d}.jpg")
         try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-ss", str(t), "-i", video_path,
-                 "-frames:v", "1", "-q:v", "3", out_path],
-                capture_output=True, timeout=30,
-            )
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                frames[t] = out_path
+            # A frame can be solid black/white (a fade-in at 0:00, a cut). If so,
+            # look a little later for a real picture; if none is found, keep the
+            # first frame we got rather than leave the section without an image.
+            chosen = None
+            first_ok = None
+            for k, offset in enumerate((0.0,) + _BLANK_RETRY_OFFSETS):
+                path = os.path.join(out_dir, f"frame_{i:03d}_{k}.jpg")
+                if not grab(t + offset, path):
+                    continue
+                if first_ok is None:
+                    first_ok = path
+                if not _is_blank(path):
+                    chosen = path
+                    break
+            chosen = chosen or first_ok
+            if chosen:
+                frames[t] = chosen
         except Exception as e:  # noqa: BLE001 - screenshots are best-effort
             print(f"[Notes] frame at {t}s failed: {e}")
     return frames
@@ -124,12 +169,23 @@ def build_study_notes_pdf(notes: dict, frames: dict, video_meta: dict, scope_lab
     # ── Sections (one per visual moment) ───────────────────────────────────
     for sec in notes.get("sections") or []:
         ts = float(sec.get("timestamp", 0.0))
+        img = _nearest_frame(frames, ts)
+        has_img = bool(img and os.path.exists(img))
+
+        # Keep heading + screenshot + the start of the note on ONE page: if they
+        # won't fit in the space left, begin a new page first (otherwise the
+        # heading gets stranded at the bottom, away from its screenshot).
+        needed = 8 + 20                      # heading + ~3 lines of note
+        if has_img:
+            needed += _image_height_mm(img, 130) + 2
+        if pdf.will_page_break(needed):
+            pdf.add_page()
+
         pdf.set_font("DejaVu", size=13)
         pdf.set_text_color(*_PURPLE)
         line(pdf, 8, f"[{_fmt_ts(ts)}]  {sec.get('heading', '')}")
 
-        img = _nearest_frame(frames, ts)
-        if img and os.path.exists(img):
+        if has_img:
             try:
                 pdf.image(img, w=130)
                 pdf.ln(2)

@@ -61,3 +61,93 @@ def test_extract_frames_keys_by_timestamp(monkeypatch, tmp_path):
     assert sorted(frames.keys()) == [5.0, 20.0]
     for p in frames.values():
         assert os.path.exists(p)
+
+
+# ── blank-frame retry + heading/screenshot kept together ─────────────────────
+
+def _make_png(path, color=None, gradient=False, size=(320, 180)):
+    from PIL import Image
+    if gradient:
+        im = Image.new("RGB", size)
+        px = im.load()
+        for x in range(size[0]):
+            for y in range(size[1]):
+                px[x, y] = (x * 255 // size[0], y * 255 // size[1], 120)
+    else:
+        im = Image.new("RGB", size, color)
+    im.save(path)
+
+
+def test_is_blank_detects_flat_black_but_not_real_pictures(tmp_path):
+    black, real = tmp_path / "b.png", tmp_path / "r.png"
+    _make_png(black, color=(0, 0, 0))
+    _make_png(real, gradient=True)
+    assert ns._is_blank(str(black)) is True
+    assert ns._is_blank(str(real)) is False
+
+
+def test_extract_frames_retries_a_black_frame_later(monkeypatch, tmp_path):
+    seeks = []
+
+    def fake_run(cmd, **kwargs):
+        seek = float(cmd[cmd.index("-ss") + 1])
+        seeks.append(seek)
+        # the video fades in from black: blank until 2s, a real picture after
+        if seek < 2.0:
+            _make_png(cmd[-1], color=(0, 0, 0))
+        else:
+            _make_png(cmd[-1], gradient=True)
+
+        class R: pass
+        return R()
+
+    monkeypatch.setattr(ns.subprocess, "run", fake_run)
+    frames = ns.extract_frames("fake.mp4", [0.0], str(tmp_path))
+    assert seeks == [0.0, 1.0, 2.0]                 # kept looking until a real frame
+    assert list(frames.keys()) == [0.0]             # still keyed by the moment's own time
+    assert ns._is_blank(frames[0.0]) is False
+
+
+def test_extract_frames_keeps_original_when_every_try_is_blank(monkeypatch, tmp_path):
+    def fake_run(cmd, **kwargs):
+        _make_png(cmd[-1], color=(0, 0, 0))
+
+        class R: pass
+        return R()
+
+    monkeypatch.setattr(ns.subprocess, "run", fake_run)
+    frames = ns.extract_frames("fake.mp4", [10.0], str(tmp_path))
+    assert 10.0 in frames and os.path.exists(frames[10.0])   # section still gets an image
+
+
+def test_heading_stays_on_same_page_as_its_screenshot(monkeypatch, tmp_path):
+    import fpdf
+    img = tmp_path / "slide.png"
+    _make_png(img, gradient=True)
+
+    pages = {"heading": {}, "image": {}}
+    orig_cell, orig_image = fpdf.FPDF.multi_cell, fpdf.FPDF.image
+
+    def spy_cell(self, w, h=None, text="", *a, **k):
+        t = k.get("txt", text) if isinstance(text, str) else text
+        if isinstance(t, str) and t.startswith("[") and "]" in t[:8]:
+            pages["heading"][t.split("]")[0]] = self.page_no()
+        return orig_cell(self, w, h, text, *a, **k)
+
+    def spy_image(self, name, *a, **k):
+        pages["image"][len(pages["image"])] = self.page_no()
+        return orig_image(self, name, *a, **k)
+
+    monkeypatch.setattr(fpdf.FPDF, "multi_cell", spy_cell)
+    monkeypatch.setattr(fpdf.FPDF, "image", spy_image)
+
+    n = 14                                   # enough tall sections to cross several pages
+    sections = [{"timestamp": float(i * 10), "heading": f"H{i}", "note": "A note. " * 12} for i in range(n)]
+    frames = {float(i * 10): str(img) for i in range(n)}
+    out = ns.build_study_notes_pdf({"title": "T", "key_takeaways": [], "sections": sections},
+                                   frames, {"title": "V", "video_id": "x"}, "Whole video")
+    assert bytes(out[:4]) == b"%PDF"
+    heading_pages = [pages["heading"][f"[{ns._fmt_ts(i * 10.0)}"] for i in range(n)]
+    image_pages = [pages["image"][i] for i in range(n)]
+    assert heading_pages == image_pages       # no heading stranded away from its screenshot
+    assert max(image_pages) > 2               # and the document really did span pages
