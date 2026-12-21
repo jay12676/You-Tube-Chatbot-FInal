@@ -1,6 +1,6 @@
 """
 Groq LLM service: summarization and RAG-based Q&A for YouTube transcripts.
-Uses Groq's ultra-fast inference with Llama 3.3 70B.
+Uses Groq's ultra-fast inference (default model: openai/gpt-oss-120b).
 """
 
 import json
@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
 # Model — override via GROQ_MODEL env var
-MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 
 def _get_client() -> Groq:

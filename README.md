@@ -30,7 +30,7 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 | Audio / Video Download | yt-dlp |
 | Speech-to-Text | Deepgram Nova-2 |
 | Captions | youtube-transcript-api |
-| LLM / Chat / Notes | Groq (Llama 3.3 70B) |
+| LLM / Chat / Notes | Groq (gpt-oss-120b) |
 | Visual understanding | Google Gemini (gemini-flash) |
 | PDF export | fpdf2 |
 | Frame extraction | ffmpeg |
@@ -193,7 +193,7 @@ project/
 | `DEEPGRAM_API_KEY` | yes | Deepgram API key for speech-to-text (fallback when no captions) |
 | `GROQ_API_KEY` | yes | Groq API key for summarization, chat, and study notes |
 | `GEMINI_API_KEY` | optional | Google Gemini key for visual understanding; if missing, the app runs audio-only |
-| `GROQ_MODEL` | optional | Groq chat model (default `llama-3.3-70b-versatile`) |
+| `GROQ_MODEL` | optional | Groq chat model (default `openai/gpt-oss-120b`) |
 | `GEMINI_VISION_MODEL` | optional | Gemini vision model (default `gemini-flash-latest`) |
 | `DEEPGRAM_MODEL` | optional | Deepgram model (default `nova-2`) |
 | `DEEPGRAM_CHUNK_DURATION_SEC` | optional | Audio chunk size for parallel STT (default `300`) |

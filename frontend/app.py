@@ -1535,17 +1535,15 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             pt = st.session_state.pause_time
             pt_str = format_duration(int(pt))
             segments_used = len([s for s in st.session_state.transcript_data if s["start"] <= pt])
-            st.markdown(f"""
-            <div class="summary-card">
-                <h3>📋 AI Summary — watched up to {pt_str}</h3>
-                <div class="summary-content">{st.session_state.summary.replace(chr(10), '<br>')}</div>
-                <div class="summary-meta">
-                    <span>📝 {segments_used} segments analyzed</span>
-                    <span>⏱️ Content: 0:00 → {pt_str}</span>
-                    <span>🤖 Powered by Groq Llama 3.3</span>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+            # Render the LLM text as native Markdown (bold, bullets, nested lists)
+            # and WITHOUT unsafe_allow_html, so model output can't inject HTML.
+            with st.container(border=True):
+                st.markdown(f"##### 📋 AI Summary — watched up to {pt_str}")
+                st.markdown(st.session_state.summary)
+                st.caption(
+                    f"📝 {segments_used} segments analyzed  ·  "
+                    f"⏱️ Content: 0:00 → {pt_str}  ·  🤖 Powered by Groq"
+                )
 
         # Chat interface
         if st.session_state.chatbot_active and st.session_state.summary:
