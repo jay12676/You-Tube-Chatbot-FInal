@@ -9,6 +9,8 @@ import streamlit as st
 import requests
 import json
 import re
+import uuid
+from html import escape as html_escape
 from dotenv import load_dotenv
 
 # Load .env from the frontend/ directory (same folder as this file)
@@ -397,6 +399,45 @@ def format_duration(seconds: int) -> str:
     return f"{m}:{s:02d}"
 
 
+def rerun_fragment() -> None:
+    """Re-run only the current fragment (so the video player isn't touched).
+
+    st.rerun() defaults to scope="app" and re-runs the whole page. Fragment scope
+    is only legal during a fragment rerun; if Streamlit says otherwise, fall back
+    to a normal rerun rather than crashing.
+    """
+    try:
+        st.rerun(scope="fragment")
+    except st.errors.StreamlitAPIException:
+        st.rerun()
+
+
+def get_session_id() -> str:
+    """Per-browser-session id, so the backend keeps one pause point per user."""
+    if "sid" not in st.session_state:
+        st.session_state.sid = uuid.uuid4().hex
+    return st.session_state.sid
+
+
+def backend_get_pause(timeout: float = 3) -> float | None:
+    """Live pause time (seconds) the player last reported for THIS session."""
+    try:
+        r = requests.get(f"{BACKEND_URL}/api/get_pause",
+                         params={"sid": get_session_id()}, timeout=timeout)
+        return r.json().get("time") if r.status_code == 200 else None
+    except Exception:
+        return None
+
+
+def backend_clear_pause(timeout: float = 3) -> None:
+    """Forget this session's stored pause point (e.g. when a new video loads)."""
+    try:
+        requests.post(f"{BACKEND_URL}/api/set_pause",
+                      json={"time": None, "sid": get_session_id()}, timeout=timeout)
+    except Exception:
+        pass
+
+
 def render_visual_timeline(visual_segments: list, query: str = "") -> None:
     """Render the searchable visual timeline as Streamlit markdown rows."""
     q = query.strip().lower()
@@ -438,15 +479,27 @@ def is_playlist_url(url: str) -> bool:
     return True
 
 
-def build_player_html(video_id: str, segments: list, title: str, words: list = None, backend_url: str = "http://localhost:8011") -> str:
+def _json_for_script(obj) -> str:
+    """json.dumps that is safe to drop inside an inline <script> block
+    (a transcript containing '</script>' or '<!--' must not end the script)."""
+    return (json.dumps(obj)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029"))
+
+
+def build_player_html(video_id: str, segments: list, title: str, words: list = None,
+                      backend_url: str = "http://localhost:8011", sid: str = "default") -> str:
     """
     Build a self-contained HTML page with side-by-side layout:
     - LEFT: YouTube video player + status bar
     - RIGHT: Live transcript that reveals each word as it is spoken
     Sends postMessage to Streamlit parent on pause with current timestamp.
     """
-    segments_json = json.dumps(segments)
-    words_json = json.dumps(words or [])
+    segments_json = _json_for_script(segments)
+    words_json = _json_for_script(words or [])
+    sid_json = _json_for_script(sid)
 
     return f"""
     <!DOCTYPE html>
@@ -778,8 +831,8 @@ def build_player_html(video_id: str, segments: list, title: str, words: list = N
                     // words drift out of sync with speech, so instead we reveal the whole
                     // line together the instant its real caption start time arrives — like
                     // normal subtitles. This stays accurately synced at the line level.
-                    // (For true per-word sync, use the "Precise word-sync" toggle, which
-                    // re-runs with Deepgram and provides real word timestamps above.)
+                    // (True per-word sync only exists when the transcript came from
+                    // Deepgram, which supplies real word timestamps — handled above.)
                     segments.forEach(function(seg, si) {{
                         var toks = seg.text.split(' ').filter(function(t){{ return t.length > 0; }});
                         var spreadEnd = (si < segments.length - 1)
@@ -799,6 +852,8 @@ def build_player_html(video_id: str, segments: list, title: str, words: list = N
                 }}
             }})();
 
+            var wordEls = [];       // cached <span> per word (filled in buildRowElements)
+            var rowEls = [];        // cached row <div> per row
             var lastActiveRow = -1;
             var userScrolling = false;
             var userScrollTimeout = null;
@@ -870,7 +925,7 @@ def build_player_html(video_id: str, segments: list, title: str, words: list = N
                     fetch('{backend_url}/api/set_pause', {{
                         method: 'POST',
                         headers: {{'Content-Type': 'application/json'}},
-                        body: JSON.stringify({{time: currentTime}})
+                        body: JSON.stringify({{time: currentTime, sid: {sid_json}}})
                     }}).catch(function() {{}});
                 }} else if (event.data === YT.PlayerState.ENDED) {{
                     dot.className = 'status-dot paused';
@@ -908,7 +963,8 @@ def build_player_html(video_id: str, segments: list, title: str, words: list = N
                         wSpan.className = 'w';
                         wSpan.id = 'w-' + (globalBase + wi);
                         // Add space before every word except the first
-                        wSpan.textContent = (wi === 0 ? '' : ' ') + escapeText(w.word);
+                        wSpan.textContent = (wi === 0 ? '' : ' ') + w.word;
+                        wordEls[globalBase + wi] = wSpan;
                         content.appendChild(wSpan);
                     }});
 
@@ -926,6 +982,7 @@ def build_player_html(video_id: str, segments: list, title: str, words: list = N
                         }};
                     }})(row.start));
 
+                    rowEls[ri] = rowDiv;
                     container.appendChild(rowDiv);
                 }});
             }}
@@ -943,34 +1000,37 @@ def build_player_html(video_id: str, segments: list, title: str, words: list = N
                 var activeRow = -1;
                 var shownWords = 0;
 
-                // Reveal individual words and track the active row
+                // Reveal words that have been spoken — and HIDE the ones that haven't
+                // (so seeking backwards doesn't leave future text on screen).
                 wordMeta.forEach(function(wm) {{
-                    var el = document.getElementById('w-' + wm.wordIndex);
+                    var el = wordEls[wm.wordIndex];
                     if (!el) return;
-                    if (time >= wm.start) {{
-                        if (!el.classList.contains('w-shown')) {{
-                            el.classList.add('w-shown');
+                    var spoken = time >= wm.start;
+                    if (spoken !== el.classList.contains('w-shown')) {{
+                        el.classList.toggle('w-shown', spoken);
+                        if (spoken) {{
                             // Hide waiting message on first word reveal
                             var waiting = document.getElementById('waitingMsg');
                             if (waiting) waiting.style.display = 'none';
                         }}
-                        shownWords++;
                     }}
+                    if (spoken) shownWords++;
                 }});
 
-                // Update row visibility and active/past state
+                // Update row visibility and active/past state (both directions)
                 rows.forEach(function(row, ri) {{
-                    var rowEl = document.getElementById('row-' + ri);
+                    var rowEl = rowEls[ri];
                     if (!rowEl) return;
-                    if (time >= row.start) {{
-                        rowEl.classList.add('row-visible');
-                        if (time >= row.start && time <= row.end + 0.5) {{
-                            rowEl.className = 'word-row row-visible row-active';
-                            activeRow = ri;
-                        }} else if (time > row.end + 0.5) {{
-                            rowEl.className = 'word-row row-visible row-past';
-                        }}
+                    var cls;
+                    if (time < row.start) {{
+                        cls = 'word-row';                              // not spoken yet → hidden
+                    }} else if (time <= row.end + 0.5) {{
+                        cls = 'word-row row-visible row-active';
+                        activeRow = ri;
+                    }} else {{
+                        cls = 'word-row row-visible row-past';
                     }}
+                    if (rowEl.className !== cls) rowEl.className = cls;
                 }});
 
                 // Auto-scroll to active row when it changes
@@ -1090,6 +1150,8 @@ if "playlist_title" not in st.session_state:
     st.session_state.playlist_title = ""
 if "pending_next" not in st.session_state:
     st.session_state.pending_next = False
+if "load_error" not in st.session_state:
+    st.session_state.load_error = None
 
 
 # ---------- UI Layout ----------
@@ -1175,6 +1237,7 @@ if _url_to_transcribe:
         st.error("❌ Invalid YouTube URL. Please paste a valid YouTube video link.")
     else:
         st.session_state.is_loading = True
+        st.session_state.load_error = None
         st.session_state.transcript_data = None
         st.session_state.visual_segments = []
         st.session_state.notes_pdf = None
@@ -1182,21 +1245,19 @@ if _url_to_transcribe:
         st.session_state.summary = None
         st.session_state.chat_history = []
         st.session_state.chatbot_active = False
-        try:
-            requests.post(f"{BACKEND_URL}/api/set_pause", json={"time": None}, timeout=2)
-        except Exception:
-            pass
+        backend_clear_pause(timeout=2)
 
+        # The backend picks the fastest route per video (YouTube captions, or audio
+        # download + Deepgram when there are none) and watches the video with Gemini
+        # at the same time — so describe that honestly instead of fixed "steps".
         progress_container = st.empty()
         with progress_container.container():
             st.markdown("---")
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.empty().info("⏳ **Step 1/3**: Extracting video info...")
-            with col2:
-                st.empty().markdown("⬜ **Step 2/3**: Downloading audio...")
-            with col3:
-                st.empty().markdown("⬜ **Step 3/3**: Transcribing in parallel chunks...")
+            st.info(
+                "⏳ **Loading video…** reading captions (or transcribing the audio if "
+                "there are none) while the AI watches the video for on-screen visuals. "
+                "This can take up to a minute for longer videos."
+            )
 
         try:
             with st.spinner(""):
@@ -1208,10 +1269,7 @@ if _url_to_transcribe:
 
             if response.status_code == 200:
                 data = response.json()
-                try:
-                    requests.post(f"{BACKEND_URL}/api/set_pause", json={"time": None}, timeout=3)
-                except Exception:
-                    pass
+                backend_clear_pause()
                 st.session_state.transcript_data = data["segments"]
                 st.session_state.words_data = data.get("words", [])
                 st.session_state.visual_segments = data.get("visual_segments", [])
@@ -1225,7 +1283,10 @@ if _url_to_transcribe:
                 st.rerun()
             else:
                 error_detail = response.json().get("detail", "Unknown error")
-                st.error(f"❌ Backend error: {error_detail}")
+                progress_container.empty()
+                # Persist the error (shown further down with a "skip" button for
+                # playlists) so a failing video never strands the user.
+                st.session_state.load_error = f"Backend error: {error_detail}"
                 st.session_state.is_loading = False
 
         except requests.exceptions.ConnectionError:
@@ -1282,6 +1343,21 @@ if st.session_state.is_playlist and st.session_state.playlist_videos:
     """, unsafe_allow_html=True)
 
 
+# ---------- Load error (+ skip to next video in a playlist) ----------
+if st.session_state.load_error:
+    st.error(f"❌ {st.session_state.load_error}")
+    _fail_idx = st.session_state.playlist_index + 1
+    if st.session_state.is_playlist and _fail_idx < len(st.session_state.playlist_videos):
+        _, _skip_col, _ = st.columns([1, 2, 1])
+        with _skip_col:
+            if st.button("⏭️ Skip this video → next in playlist",
+                         use_container_width=True, key="skip_failed_btn"):
+                st.session_state.playlist_index = _fail_idx
+                st.session_state.pending_next = True
+                st.session_state.load_error = None
+                st.rerun()
+
+
 # ---------- Display Video + Transcript ----------
 # Render once a transcription has completed — transcript_data is a list (possibly
 # empty for a no-speech video that only has visual segments), so check `is not None`
@@ -1295,7 +1371,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
 
     st.markdown(f"""
     <div class="video-info-card">
-        <h3>{st.session_state.video_title}</h3>
+        <h3>{html_escape(str(st.session_state.video_title or ""))}</h3>
         <div class="meta">
             <span>⏱️ {duration_str}</span>
             <span>📝 {num_segments} segments</span>
@@ -1335,6 +1411,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
         words=st.session_state.words_data,
         title=st.session_state.video_title,
         backend_url=BACKEND_URL,
+        sid=get_session_id(),
     )
 
     # Side-by-side layout: height needs video (aspect 16:9 at ~half width) + status bar
@@ -1364,6 +1441,12 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             )
             render_visual_timeline(st.session_state.visual_segments, vt_query)
         st.markdown('<div class="custom-divider"></div>', unsafe_allow_html=True)
+    else:
+        st.caption(
+            "📺 No on-screen visuals were captured for this video (the vision AI may be "
+            "busy, out of quota, or not configured, or nothing visual was detected). "
+            "Transcript, summary and chat still work — reload the video to retry."
+        )
 
     # ==========================================
     # EXPORT STUDY NOTES (PDF)
@@ -1386,13 +1469,9 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
         # and the backend would fall back to the whole video.
         _pause_t = float(st.session_state.pause_time or 0)
         if _scope == "pause":
-            try:
-                _pr = requests.get(f"{BACKEND_URL}/api/get_pause", timeout=3)
-                _live_pause = _pr.json().get("time") if _pr.status_code == 200 else None
-                if _live_pause and _live_pause > 0:
-                    _pause_t = float(_live_pause)
-            except Exception:
-                pass
+            _live_pause = backend_get_pause()
+            if _live_pause and _live_pause > 0:
+                _pause_t = float(_live_pause)
             if _pause_t <= 0:
                 st.warning("⏸️ Pause the video first, then choose “Up to pause point.” "
                            "No pause detected — using the whole video instead.")
@@ -1445,11 +1524,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
     # ==========================================
 
     # --- Auto-detect pause time from backend, then offer summary ---
-    try:
-        pause_resp = requests.get(f"{BACKEND_URL}/api/get_pause", timeout=3)
-        detected_pause = pause_resp.json().get("time") if pause_resp.status_code == 200 else None
-    except Exception:
-        detected_pause = None
+    detected_pause = backend_get_pause()
 
     if detected_pause and detected_pause > 0:
         pt_display = format_duration(int(detected_pause))
@@ -1479,11 +1554,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
 
     # On click, re-fetch pause time (catches pauses that happened before button render)
     if summary_clicked:
-        try:
-            pause_resp = requests.get(f"{BACKEND_URL}/api/get_pause", timeout=3)
-            detected_pause = pause_resp.json().get("time") if pause_resp.status_code == 200 else None
-        except Exception:
-            detected_pause = None
+        detected_pause = backend_get_pause()
 
     input_pause_time = detected_pause or 0
 
@@ -1578,13 +1649,15 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                         answer = f"Could not connect to backend: {str(e)}"
 
                 st.session_state.chat_history.append({"role": "assistant", "content": answer})
-                # Rerun only this fragment — video player is untouched
-                st.rerun()
+                # Rerun only this fragment — video player is untouched.
+                # (A bare st.rerun() defaults to scope="app" and would re-run the
+                # whole page on every chat message.)
+                rerun_fragment()
 
             if st.session_state.chat_history:
                 if st.button("🗑️ Clear Chat", key="clear_chat_btn"):
                     st.session_state.chat_history = []
-                    st.rerun()
+                    rerun_fragment()
 
     summary_and_chat()
 

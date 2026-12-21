@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-yt-dlp
+yt-dlp[default]>=2026.4.7
 httpx
 python-dotenv
 streamlit

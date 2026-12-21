@@ -7,6 +7,7 @@ import re
 import os
 import sys
 import base64
+import shutil
 import tempfile
 
 # Fix Windows console encoding for Unicode
@@ -40,6 +41,15 @@ def _get_ydl_auth_opts() -> dict:
     proxy = os.getenv("YTDLP_PROXY")
     if proxy:
         opts["proxy"] = proxy
+
+    # YouTube stream URLs need a JavaScript runtime to solve the signature
+    # challenge; without one yt-dlp gets HTTP 403 on every media download
+    # (metadata still works, which hides the problem). yt-dlp only auto-enables
+    # deno, so enable whichever supported runtime is installed.
+    for runtime in ("deno", "node", "bun"):
+        if shutil.which(runtime):
+            opts["js_runtimes"] = {runtime: {}}
+            break
     return opts
 
 
@@ -196,6 +206,7 @@ def extract_playlist_info(url: str) -> dict:
         "no_warnings": True,
         "extract_flat": True,   # metadata only, no download
         "ignoreerrors": True,   # skip unavailable videos
+        **_get_ydl_auth_opts(),
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)

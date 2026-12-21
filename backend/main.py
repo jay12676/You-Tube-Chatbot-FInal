@@ -137,8 +137,31 @@ class ExportNotesRequest(BaseModel):
     pause_time: float = 0.0
 
 
-# In-memory pause store (per-server, good enough for single-user dev use)
-_pause_store: dict = {"time": None}
+# In-memory pause store, keyed by a per-browser-session id so several people
+# using the same server don't overwrite each other's pause point.
+_DEFAULT_SID = "default"
+_MAX_SESSIONS = 500
+_pause_store: dict[str, float] = {}
+
+# The study-notes PDF pairs ONE screenshot with ONE section. To keep that 1:1
+# (and the Groq request inside its token limit) long visual timelines are thinned
+# to at most this many moments before notes + frames are built.
+MAX_NOTE_MOMENTS = 40
+
+
+def _thin_moments(visuals: list[dict], limit: int = MAX_NOTE_MOMENTS) -> list[dict]:
+    """Sort by start, drop moments <1s after the previous kept one, evenly sample to `limit`."""
+    kept: list[dict] = []
+    last = None
+    for v in sorted((v for v in visuals if "start" in v), key=lambda v: float(v["start"])):
+        t = float(v["start"])
+        if last is None or t - last >= 1.0:
+            kept.append(v)
+            last = t
+    if len(kept) > limit:
+        step = len(kept) / limit
+        kept = [kept[int(i * step)] for i in range(limit)]
+    return kept
 
 
 # ---------- Routes ----------
@@ -165,17 +188,19 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
     audio_path = await asyncio.to_thread(download_audio, url, video_info["id"])
     print(f"[API] Audio saved: {audio_path}")
 
-    transcript_result = await transcribe_audio(audio_path)
+    try:
+        transcript_result = await transcribe_audio(audio_path)
+    finally:
+        # Remove the downloaded audio even when transcription fails.
+        try:
+            if os.path.exists(audio_path):
+                os.remove(audio_path)
+                print(f"[API] Cleaned up audio file: {audio_path}")
+        except Exception as cleanup_err:
+            print(f"[API] Warning: Could not delete audio file: {cleanup_err}")
+
     print(f"[API] Deepgram transcription: {len(transcript_result['segments'])} segments, "
           f"{len(transcript_result.get('words', []))} words")
-
-    try:
-        if os.path.exists(audio_path):
-            os.remove(audio_path)
-            print(f"[API] Cleaned up audio file: {audio_path}")
-    except Exception as cleanup_err:
-        print(f"[API] Warning: Could not delete audio file: {cleanup_err}")
-
     return transcript_result
 
 
@@ -192,9 +217,13 @@ async def transcribe_video(request: VideoRequest):
         vision_task = asyncio.create_task(analyze_video_visuals(request.url, 0))
 
         # Step 2: Extract metadata + run the audio transcript pipeline.
-        video_info = await asyncio.to_thread(extract_video_info, request.url)
-        print(f"[API] Video: {video_info['title']} (duration: {video_info['duration']}s)", flush=True)
-        transcript_result = await _get_audio_transcript(request.url, video_info)
+        try:
+            video_info = await asyncio.to_thread(extract_video_info, request.url)
+            print(f"[API] Video: {video_info['title']} (duration: {video_info['duration']}s)", flush=True)
+            transcript_result = await _get_audio_transcript(request.url, video_info)
+        except BaseException:
+            vision_task.cancel()  # don't leave the Gemini call running orphaned
+            raise
 
         # Step 3: Collect the visual analysis (already running in parallel).
         visual_segments = await vision_task
@@ -325,11 +354,12 @@ async def export_notes(request: ExportNotesRequest):
     else:
         scope_label = f"Up to {int(pause // 60)}:{int(pause % 60):02d}"
 
-    # Visual moments in scope → screenshot timestamps
+    # Visual moments in scope, thinned so every section gets its own screenshot.
     scoped_visuals = request.visual_segments
     if pause is not None:
         scoped_visuals = [v for v in scoped_visuals if v.get("start", 0) <= pause]
-    timestamps = [float(v["start"]) for v in scoped_visuals if "start" in v]
+    scoped_visuals = _thin_moments(scoped_visuals)
+    timestamps = [float(v["start"]) for v in scoped_visuals]
 
     tmp_dir = tempfile.mkdtemp(prefix="notes_frames_")
     state: dict = {"video_path": None}
@@ -347,7 +377,7 @@ async def export_notes(request: ExportNotesRequest):
 
     async def _build_notes() -> dict:
         return await asyncio.to_thread(
-            generate_study_notes, request.segments, request.visual_segments, pause
+            generate_study_notes, request.segments, scoped_visuals, pause
         )
 
     try:
@@ -378,14 +408,22 @@ async def export_notes(request: ExportNotesRequest):
 @app.post("/api/set_pause")
 def set_pause(data: dict):
     """Called by the player JS when the video is paused."""
-    _pause_store["time"] = data.get("time")
+    sid = str(data.get("sid") or _DEFAULT_SID)[:64]
+    t = data.get("time")
+    if t is None:
+        _pause_store.pop(sid, None)
+    else:
+        _pause_store.pop(sid, None)          # re-insert → newest last
+        _pause_store[sid] = float(t)
+        while len(_pause_store) > _MAX_SESSIONS:
+            _pause_store.pop(next(iter(_pause_store)))   # evict oldest
     return {"ok": True}
 
 
 @app.get("/api/get_pause")
-def get_pause():
-    """Returns the most recently stored pause time."""
-    return {"time": _pause_store["time"]}
+def get_pause(sid: str = _DEFAULT_SID):
+    """Returns the most recently stored pause time for this browser session."""
+    return {"time": _pause_store.get(sid[:64])}
 
 
 @app.get("/api/health")

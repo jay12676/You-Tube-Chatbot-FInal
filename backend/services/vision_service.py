@@ -17,6 +17,8 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env
 
 VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-flash-latest")
 
+_RETRY_DELAYS = (2, 5, 10)   # seconds between retries on a transient 503
+
 _PROMPT = (
     "You are analyzing a video to capture what is shown ON SCREEN (not spoken). "
     "Identify the meaningful visual moments: new slides, diagrams, charts, "
@@ -156,11 +158,22 @@ async def analyze_video_visuals(youtube_url: str, duration: int) -> list[dict]:
         print("[Vision] GEMINI_API_KEY not set — skipping visual analysis")
         return []
     clean_url = _normalize_youtube_url(youtube_url)
-    try:
-        raw = await asyncio.to_thread(_call_gemini, clean_url)
-        segments = _parse_visual_response(raw)
-        print(f"[Vision] Got {len(segments)} visual segments")
-        return segments
-    except Exception as e:  # noqa: BLE001 - vision must never break transcribe
-        print(f"[Vision] Analysis failed ({type(e).__name__}: {e}) — continuing audio-only")
-        return []
+    # Gemini regularly answers 503 "high demand" for a few seconds. Retry those
+    # (only those — quota/429 and other errors fail fast) with a short backoff.
+    delays = _RETRY_DELAYS
+    for attempt in range(len(delays) + 1):
+        try:
+            raw = await asyncio.to_thread(_call_gemini, clean_url)
+            segments = _parse_visual_response(raw)
+            print(f"[Vision] Got {len(segments)} visual segments")
+            return segments
+        except Exception as e:  # noqa: BLE001 - vision must never break transcribe
+            msg = str(e)
+            transient = "503" in msg or "UNAVAILABLE" in msg
+            if transient and attempt < len(delays):
+                print(f"[Vision] Gemini busy (attempt {attempt + 1}); retrying in {delays[attempt]}s")
+                await asyncio.sleep(delays[attempt])
+                continue
+            print(f"[Vision] Analysis failed ({type(e).__name__}: {e}) — continuing audio-only")
+            return []
+    return []

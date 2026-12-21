@@ -289,7 +289,12 @@ async def transcribe_audio(audio_path: str) -> dict:
         _transcribe_single_file(cpath, api_key, label=f"chunk {i+1}/{len(chunks)}")
         for i, (cpath, _) in enumerate(chunks)
     ]
-    chunk_results = await asyncio.gather(*tasks)
+    try:
+        chunk_results = await asyncio.gather(*tasks)
+    finally:
+        # Always remove the temp chunk files — even when a chunk request fails.
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     # ── Merge with timestamp offsets ──────────────────────────────────────────
     merged_segments: list[dict] = []
@@ -318,13 +323,6 @@ async def transcribe_audio(audio_path: str) -> dict:
     merged_segments.sort(key=lambda s: s["start"])
     merged_words.sort(key=lambda w: w["start"])
     full_text = " ".join(merged_texts)
-
-    # Clean up temp chunk files
-    if temp_dir:
-        try:
-            shutil.rmtree(temp_dir)
-        except Exception:
-            pass
 
     print(
         f"[Deepgram] Merged: {len(merged_segments)} segments, "
