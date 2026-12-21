@@ -211,10 +211,16 @@ def extract_playlist_info(url: str) -> dict:
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if not info:
-            # yt-dlp returns None for un-enumerable lists (e.g. RD radio mixes)
+            # yt-dlp returns None for lists it can't enumerate. Say WHY as best we
+            # can instead of always blaming radio mixes.
+            if list_match and list_match.group(1).startswith("RD"):
+                raise ValueError(
+                    "This is a YouTube auto-mix/radio (list starting with 'RD'), which can't "
+                    "be loaded as a playlist. Paste the single video URL instead."
+                )
             raise ValueError(
-                "Could not load this playlist — it may be a YouTube auto-mix/radio "
-                "(list starting with 'RD'). Paste the single video URL instead."
+                "Could not load this playlist. Check that the link is correct and that the "
+                "playlist is public (private or deleted playlists can't be loaded)."
             )
         # Force-materialise the LazyList INSIDE the context so the ydl
         # network session is still open when each entry is fetched.
@@ -223,16 +229,26 @@ def extract_playlist_info(url: str) -> dict:
     print(f"[YouTube] Raw entries fetched: {len(raw_entries)}")
 
     videos = []
+    skipped = 0
     for entry in raw_entries:
         if not entry:
+            skipped += 1
             continue
-        vid_id = entry.get("id") or entry.get("url", "").split("v=")[-1].split("&")[0]
+        vid_id = entry.get("id") or (entry.get("url") or "").split("v=")[-1].split("&")[0]
         if not vid_id:
             print(f"[YouTube] Skipping entry with no id: {list(entry.keys())}")
+            skipped += 1
+            continue
+        title = (entry.get("title") or "").strip()
+        # Private/deleted/unavailable videos come back from yt-dlp with a placeholder
+        # title or with NO title and NO duration. They can't be transcribed, and a
+        # None title used to make the whole playlist fail validation — skip them.
+        if title in ("[Private video]", "[Deleted video]") or (not title and not entry.get("duration")):
+            skipped += 1
             continue
         videos.append({
             "id": vid_id,
-            "title": entry.get("title", "Unknown Title"),
+            "title": title or "Untitled video",
             "duration": int(entry.get("duration") or 0),
             "thumbnail": (
                 entry.get("thumbnail")
@@ -241,9 +257,15 @@ def extract_playlist_info(url: str) -> dict:
             "url": f"https://www.youtube.com/watch?v={vid_id}",
         })
 
-    print(f"[YouTube] Playlist '{info.get('title')}': {len(videos)} videos")
+    print(f"[YouTube] Playlist '{info.get('title')}': {len(videos)} videos "
+          f"({skipped} unavailable skipped)")
+    if not videos:
+        raise ValueError(
+            "This playlist has no playable videos (every entry is private, deleted or unavailable)."
+        )
     return {
-        "playlist_title": info.get("title", "Untitled Playlist"),
+        "playlist_title": info.get("title") or "Untitled Playlist",
         "videos": videos,
         "total": len(videos),
+        "skipped": skipped,
     }

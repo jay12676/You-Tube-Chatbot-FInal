@@ -1205,6 +1205,7 @@ if load_clicked and url_input:
                     pl_data = pl_resp.json()
                     st.session_state.playlist_videos = pl_data["videos"]
                     st.session_state.playlist_title = pl_data["playlist_title"]
+                    st.session_state.playlist_skipped = pl_data.get("skipped", 0)
                     st.session_state.playlist_index = 0
                     if pl_data["videos"]:
                         _url_to_transcribe = pl_data["videos"][0]["url"]
@@ -1341,6 +1342,11 @@ if st.session_state.is_playlist and st.session_state.playlist_videos:
         <div class="playlist-queue">{cards_html}</div>
     </div>
     """, unsafe_allow_html=True)
+    _skipped_n = st.session_state.get("playlist_skipped", 0)
+    if _skipped_n:
+        st.caption(f"ℹ️ {_skipped_n} private, deleted or unavailable "
+                   f"video{'s' if _skipped_n != 1 else ''} in this playlist "
+                   f"{'were' if _skipped_n != 1 else 'was'} skipped.")
 
 
 # ---------- Load error (+ skip to next video in a playlist) ----------

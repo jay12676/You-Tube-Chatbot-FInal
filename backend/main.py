@@ -127,6 +127,7 @@ class PlaylistResponse(BaseModel):
     playlist_title: str
     videos: list[PlaylistVideoItem]
     total: int
+    skipped: int = 0   # private / deleted / unavailable entries left out
 
 
 class ExportNotesRequest(BaseModel):
@@ -324,6 +325,7 @@ def get_playlist(request: VideoRequest):
             playlist_title=result["playlist_title"],
             videos=[PlaylistVideoItem(**v) for v in result["videos"]],
             total=result["total"],
+            skipped=result.get("skipped", 0),
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
