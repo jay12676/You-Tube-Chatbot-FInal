@@ -454,7 +454,15 @@ def build():
     h2(pdf, "Visual Timeline, summary, chat, export")
     bullets(pdf, [
         "Visual Timeline: separate searchable panel, auto-expanded for visuals-only videos. If "
-        "Gemini returned nothing, a note says so instead of silently hiding the panel.",
+        "Gemini returned nothing, a note says so instead of silently hiding the panel. It is "
+        "SPOILER-SAFE: it only lists moments up to the pause point (a checkbox reveals the rest; "
+        "videos with no speech start with everything shown). It lives in its own fragment that "
+        "re-reads the pause point every 3 seconds, so it follows the player without rerunning "
+        "the page or touching the video.",
+        "Full Transcript panel: timestamped 30-second paragraphs (tiny caption pieces merged so it "
+        "reads as sentences) in a scroll box, read-only, with a Download .txt button. It follows "
+        "the same pause-point rule as the timeline. The pure logic lives in frontend/view_helpers.py "
+        "so it can be unit-tested without Streamlit.",
         "Summary + chat live in an st.fragment so only that part re-runs. NOTE: a bare st.rerun() "
         "defaults to scope='app' and re-runs the WHOLE page; the chat uses "
         "st.rerun(scope='fragment') (with a safe fallback) so the player isn't touched.",
@@ -552,8 +560,10 @@ def build():
         "test_caption_service.py — original-language selection and mislabelled-track skipping.",
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
         "Gemini 503 retry (and no retry on quota), JS-runtime detection, Deepgram temp cleanup.",
+        "test_view_helpers.py — spoiler limits for the timeline and transcript, paragraph merging, "
+        "HTML escaping, timestamped .txt output.",
     ])
-    body(pdf, "55 tests in total, all passing. Real-network behaviour (YouTube, Gemini, Groq) is "
+    body(pdf, "62 tests in total, all passing. Real-network behaviour (YouTube, Gemini, Groq) is "
               "checked by hand against a running backend.")
 
     # ---------------- Phase 12 (Run) ----------------
@@ -574,8 +584,9 @@ def build():
               "python -m uvicorn backend.main:app --host 0.0.0.0 --port 8011\n"
               "\n"
               "# Terminal 2 (frontend)\n"
-              "venv\\Scripts\\streamlit run frontend/app.py --server.port 8501")
-    body(pdf, "Open  http://localhost:8501")
+              "venv\\Scripts\\streamlit run frontend/app.py --server.port 8502")
+    body(pdf, "Open  http://localhost:8502  (8501 may already belong to another app on your "
+              "machine; if the page isn't this project, use a free port.)")
     h2(pdf, "Useful checks")
     code(pdf, "http://localhost:8011/api/health     # backend health\n"
               "http://localhost:8011/docs           # interactive API docs\n"
@@ -729,6 +740,27 @@ def build():
        "count that the UI displays, and raise a specific error when nothing is playable. The "
        "'radio mix' message is now only for real RD lists. Verified on that real playlist: 14 loaded, "
        "5 skipped; a 47-video playlist still loads fully.")
+
+    qa(pdf, "The Full Transcript box and Visual Timeline were hard to use and gave away the ending. Fix?",
+       "Testing a 19-minute Hindi video showed two problems. The Full Transcript was one editable "
+       "300px text box holding ~3,500 words with no timestamps, no copy or download, and it ignored "
+       "the pause point — so it revealed the whole video while the summary, chat and PDF respected "
+       "'watched so far'. The Visual Timeline had the same leak (it listed a late scene at 18:27 "
+       "while paused at 2:40). Fix: both now show only what is up to the pause point, with an "
+       "opt-in checkbox for the rest; the transcript becomes read-only 30-second timestamped "
+       "paragraphs with a .txt download. Because the page only learns of a new pause when it "
+       "reruns, each panel is an st.fragment(run_every=3s) that re-reads the pause point — the "
+       "video iframe sits outside it and isn't touched. Verified headlessly (no pause: nothing "
+       "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). Not "
+       "verified: how the 3-second refresh feels in a real browser.")
+    qa(pdf, "Any known limitations left?",
+       "Honest list: (1) the PDF's bundled font (DejaVu Sans) has no Devanagari glyphs, so Hindi "
+       "words in a video title or in the notes come out blank in the exported PDF — English text "
+       "and screenshots are fine; the fix would be bundling a Devanagari font. (2) Gemini's "
+       "timestamps can be a second or two off, so a note may describe a neighbouring frame. "
+       "(3) Music tags like [♪♪♪] appear in captions. (4) st.components.v1.html is deprecated "
+       "(still works in the installed Streamlit). (5) The no-caption path (audio + Deepgram) was "
+       "not exercised end to end locally.")
 
     pdf.add_page()
     qa(pdf, "The notes just described the screen ('an image appears'). How did you make them teach?",
