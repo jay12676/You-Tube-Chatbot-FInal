@@ -1425,8 +1425,9 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
 
     # Side-by-side layout: height needs video (aspect 16:9 at ~half width) + status bar
     component_height = 550
-    import streamlit.components.v1 as components
-    components.html(html, height=component_height, scrolling=False)
+    # st.iframe replaces the deprecated components.html (same sandboxed srcdoc iframe;
+    # the page inside already sets overflow:hidden, so no scrollbars appear).
+    st.iframe(html, height=component_height)
 
     # Divider
     st.markdown('<div class="custom-divider"></div>', unsafe_allow_html=True)

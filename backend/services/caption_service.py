@@ -6,6 +6,7 @@ Why: YouTube's auto-generated captions cover every spoken word with timestamps,
 including words Deepgram misses due to background music or low-confidence detections.
 """
 
+import re
 from youtube_transcript_api import YouTubeTranscriptApi
 
 
@@ -26,6 +27,20 @@ _NON_LATIN_LANGS = {
     "hi", "ta", "te", "kn", "ml", "mr", "bn", "gu", "pa",
     "ru", "ja", "ko", "zh", "ar", "fa", "ur", "th", "he", "el",
 }
+
+
+# YouTube captions mark non-speech with tags like [Music], [Applause], [♪♪♪] or
+# [संगीत], and sometimes bare ♪ notes. They are noise in a transcript (and in the
+# summary/chat context), so they are stripped; a caption that is only a tag is dropped.
+_SOUND_TAG = re.compile(r"\[[^\]\n]{0,40}\]")
+_MUSIC_NOTES = re.compile(r"[♪♫♬♩]+")
+
+
+def clean_caption_text(text: str) -> str:
+    """Remove [sound tags] and music notes from one caption line."""
+    text = _SOUND_TAG.sub(" ", text or "")
+    text = _MUSIC_NOTES.sub(" ", text)
+    return " ".join(text.split())
 
 
 def _script_matches(text: str, lang_code: str) -> bool:
@@ -175,7 +190,7 @@ def get_youtube_captions(video_id: str) -> dict | None:
     # 5. Convert to our standard segment format
     segments = []
     for entry in entries:
-        text = entry.text.strip()
+        text = clean_caption_text(entry.text)
         if not text:
             continue
         start = float(entry.start)

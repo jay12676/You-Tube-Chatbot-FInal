@@ -131,3 +131,15 @@ def test_no_autotrack_prefers_videos_own_track_over_global_priority(monkeypatch)
 
     assert result["detected_language"] == "fr"
     assert "Bonjour tout le monde" in result["full_text"]
+
+
+# ── non-speech tags are stripped from captions ───────────────────────────────
+
+def test_clean_caption_text_strips_tags_and_music_notes():
+    from backend.services.caption_service import clean_caption_text
+    assert clean_caption_text("[♪♪♪]") == ""
+    assert clean_caption_text("[Music]") == ""
+    assert clean_caption_text("[संगीत]") == ""
+    assert clean_caption_text("♪ Never gonna give you up ♪") == "Never gonna give you up"
+    assert clean_caption_text("Hello [Applause] world") == "Hello world"
+    assert clean_caption_text("सर पिज़्ज़ा गलेरिया") == "सर पिज़्ज़ा गलेरिया"   # speech untouched

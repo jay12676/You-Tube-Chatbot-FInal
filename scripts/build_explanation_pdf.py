@@ -442,7 +442,7 @@ def build():
               "(sid) is also kept; it is sent with every set/get of the pause point so the backend "
               "stores one pause per browser session instead of one global value.")
     h2(pdf, "The video player + live transcript sync")
-    body(pdf, "build_player_html returns a self-contained HTML+JS block (components.html). It loads "
+    body(pdf, "build_player_html returns a self-contained HTML+JS block (rendered with st.iframe). It loads "
               "the YouTube IFrame API; a JS loop polls the real playback time every 100 ms and "
               "reveals transcript lines as their timestamps arrive, and posts the pause time to "
               "/api/set_pause.")
@@ -563,13 +563,14 @@ def build():
         "test_transcribe_api.py / test_export_notes_api.py — endpoints with services mocked.",
         "test_youtube_video.py — clean-URL + noplaylist behaviour, and playlist handling "
         "(skip unavailable entries, accurate error messages).",
-        "test_caption_service.py — original-language selection and mislabelled-track skipping.",
+        "test_caption_service.py — original-language selection, mislabelled-track skipping, and "
+        "stripping of [Music]/[♪♪♪] tags.",
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
         "Gemini 503 retry (and no retry on quota), JS-runtime detection, Deepgram temp cleanup.",
         "test_view_helpers.py — spoiler limits for the timeline and transcript, paragraph merging, "
         "HTML escaping, timestamped .txt output.",
     ])
-    body(pdf, "63 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network behaviour (YouTube, Gemini, Groq) is "
+    body(pdf, "64 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network behaviour (YouTube, Gemini, Groq) is "
               "checked by hand against a running backend.")
 
     # ---------------- Phase 12 (Run) ----------------
@@ -775,9 +776,20 @@ def build():
        "Honest list: (1) the PDF font covers Latin and Devanagari only — other scripts (Tamil, "
        "Arabic, CJK...) would still drop out; each would need its own fallback font. (2) Gemini's "
        "timestamps can be a second or two off, so a note may describe a neighbouring frame. "
-       "(3) Music tags like [♪♪♪] appear in captions. (4) st.components.v1.html is deprecated "
-       "(still works in the installed Streamlit). (5) The no-caption path (audio + Deepgram) was "
-       "not exercised end to end locally.")
+       "(3) The no-caption path (audio + Deepgram) was not exercised end to end locally. "
+       "(4) I verified the player swap to st.iframe headlessly (same sandboxed srcdoc iframe), but "
+       "play/pause/seek in a real browser is for the user to confirm. Fixed since the last "
+       "version of this list: music tags and the deprecated components.html (see next answer).")
+    qa(pdf, "What small polish items did you fix at the end?",
+       "Three. (1) Captions contain non-speech tags like [♪♪♪], [Music] or the Hindi-language equivalent that "
+       "cluttered the transcript and the LLM context; a small clean_caption_text strips bracketed "
+       "tags and music notes and drops lines that were only a tag (Rick Astley 61 -> 60 lines, no "
+       "tags left; the 548-line Hindi video unchanged in count). (2) The exported PDF used fpdf2's "
+       "default justified alignment, which stretched short lines like the title into big word gaps; "
+       "all PDF text is now left-aligned. (3) Streamlit said components.html would be removed after "
+       "2026-06-01 (already past), so the player now uses st.iframe: both enqueue the same iframe "
+       "element with srcdoc and the same sandbox, and the player page already hides its own "
+       "scrollbars. Backend restarted and a real export re-run to confirm; 64 tests pass.")
 
     pdf.add_page()
     qa(pdf, "The notes just described the screen ('an image appears'). How did you make them teach?",

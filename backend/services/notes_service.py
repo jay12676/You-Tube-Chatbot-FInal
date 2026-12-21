@@ -152,8 +152,10 @@ def build_study_notes_pdf(notes: dict, frames: dict, video_meta: dict, scope_lab
     from fpdf.enums import XPos, YPos
 
     def line(pdf, h, txt):
-        # multi_cell that returns the cursor to the left margin on the next line
-        pdf.multi_cell(0, h, txt, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        # multi_cell that returns the cursor to the left margin on the next line.
+        # Left-aligned: fpdf2 justifies by default, which stretches short lines
+        # (titles, bullets) into big word gaps.
+        pdf.multi_cell(0, h, txt, align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     pdf = FPDF()
     pdf.add_font("DejaVu", "", _FONT_PATH)
