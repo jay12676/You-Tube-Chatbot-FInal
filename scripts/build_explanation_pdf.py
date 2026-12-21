@@ -268,10 +268,10 @@ def build():
     pairs = [
         ("Streamlit", "Frontend UI in pure Python — fast to build, no JS/HTML framework needed."),
         ("FastAPI + Uvicorn", "The backend web framework + the server that runs it. Async, fast, auto-docs at /docs."),
-        ("yt-dlp", "Downloads audio/video and reads video metadata from YouTube."),
+        ("yt-dlp (+ a JS runtime)", "Downloads audio/video and reads video metadata from YouTube. Needs yt-dlp[default] (its challenge solver) plus node or deno installed, or YouTube answers HTTP 403."),
         ("youtube-transcript-api", "Fetches YouTube's own captions (fast, free, accurate)."),
         ("Deepgram (Nova-2)", "Speech-to-text FALLBACK when a video has no captions."),
-        ("Groq (Llama 3.3 70B)", "The LLM: writes summaries, answers chat, generates study notes. Very fast."),
+        ("Groq (gpt-oss-120b)", "The LLM: writes summaries, answers chat, generates study notes. Very fast. The model is configurable (GROQ_MODEL) because Groq retires models over time."),
         ("Google Gemini (flash)", "The VISION model: 'watches' the video and describes what's on screen."),
         ("fpdf2", "Builds the PDF study pack in pure Python."),
         ("ffmpeg", "Splits audio into chunks (Deepgram) and grabs frame screenshots (notes)."),
@@ -312,9 +312,14 @@ def build():
     bullets(pdf, [
         "DEEPGRAM_API_KEY, GROQ_API_KEY — required.",
         "GEMINI_API_KEY — optional; without it the app runs audio-only (no visuals).",
-        "GROQ_MODEL, GEMINI_VISION_MODEL, DEEPGRAM_MODEL — optional model overrides.",
+        "GROQ_MODEL, GEMINI_VISION_MODEL, DEEPGRAM_MODEL — optional model overrides "
+        "(default Groq model: openai/gpt-oss-120b).",
+        "YTDLP_COOKIES_B64, YTDLP_PROXY — optional; help yt-dlp on servers YouTube treats as bots.",
     ])
-    body(pdf, "Why .env? So secrets stay out of the code and out of GitHub. .gitignore excludes it.")
+    body(pdf, "Why .env? So secrets stay out of the code and out of GitHub. .gitignore excludes it. "
+              "A model name pinned in .env overrides the code default, so when a provider retires a "
+              "model (Groq returned 404 'model_not_found' for llama-3.3-70b-versatile) update it "
+              "in .env on EVERY machine, including the server.")
 
     # ---------------- Phase 5 ----------------
     pdf.add_page()
@@ -339,7 +344,8 @@ def build():
         "/api/chat          — answer a question (RAG)",
         "/api/export_notes  — build & return the PDF study pack",
         "/api/playlist      — list all videos in a playlist",
-        "/api/set_pause, /api/get_pause — remember where you paused",
+        "/api/set_pause, /api/get_pause — remember where you paused (stored per browser "
+        "session id, so several users don't overwrite each other)",
         "/api/health        — check that API keys are configured",
     ])
     body(pdf, "A route reads the validated request, calls the right service(s), wraps the result, and "
@@ -377,11 +383,18 @@ def build():
     body(pdf, "Metadata + audio download + low-res video download + playlist expansion via yt-dlp. "
               "Always uses a CLEAN url + noplaylist so a radio-mix URL can't pull a different video.")
     code(pdf, "clean_url = f'https://www.youtube.com/watch?v={video_id}'\n"
-              "ydl_opts = { ..., 'noplaylist': True }")
+              "ydl_opts = { ..., 'noplaylist': True, 'js_runtimes': {'node': {}} }")
+    body(pdf, "Metadata and captions work without any special setup, but downloading the actual "
+              "video/audio stream needs yt-dlp to solve YouTube's signature challenge. That takes an "
+              "up-to-date yt-dlp[default] (which ships the solver) AND a JavaScript runtime. The "
+              "service auto-detects deno / node / bun and enables the first one found. Cookies and "
+              "a proxy (YTDLP_COOKIES_B64 / YTDLP_PROXY) apply to playlists too.")
     h2(pdf, "6.4  vision_service.py (Gemini)")
     body(pdf, "Sends the video URL to Gemini, gets JSON moments {timestamp, end, label, "
               "description}. Robustness: URL normalisation, strict JSON parsing (MM:SS→seconds, drop "
-              "bad rows, sort), and graceful empty [] on any failure so it never breaks transcribe.")
+              "bad rows, sort), retry on a transient Gemini 503 'high demand' (2s/5s/10s backoff — "
+              "never on quota errors), and graceful empty [] on any other failure so it never "
+              "breaks transcribe. When no visuals come back, the UI says so.")
     h2(pdf, "6.5  groq_service.py (LLM)")
     body(pdf, "summarize_transcript and chat_with_context share _build_context, which interleaves "
               "spoken lines and [VISUAL ...] lines chronologically up to the pause. "
@@ -389,10 +402,15 @@ def build():
               "none), attaches the narration spoken during each, and asks Groq (JSON mode) to enrich "
               "each unit BY INDEX with a teaching note.")
     h2(pdf, "6.6  notes_service.py")
-    body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual timestamp (de-duplicated and "
-              "capped). build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
+    body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual timestamp. "
+              "build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
               "section per moment — heading, the matching screenshot, and the teaching note — using "
               "the bundled Unicode font so non-Latin transcripts render.")
+    body(pdf, "Before notes and frames are built, main.py THINS the visual moments (drop any <1s "
+              "after the previous one, then sample evenly down to at most 40). The same thinned list "
+              "feeds both the Groq notes and the screenshots, so every section has exactly its own "
+              "frame, and the Groq request stays inside the free-tier token limit however long the "
+              "video is.")
 
     # ---------------- Phase 7 ----------------
     pdf.add_page()
@@ -401,7 +419,9 @@ def build():
               "memory that survives.")
     h2(pdf, "Session state")
     body(pdf, "transcript_data, visual_segments, video_id, pause_time, summary, chat_history, "
-              "notes_pdf persist across re-runs and reset on a new video.")
+              "notes_pdf persist across re-runs and reset on a new video. A random per-session id "
+              "(sid) is also kept; it is sent with every set/get of the pause point so the backend "
+              "stores one pause per browser session instead of one global value.")
     h2(pdf, "The video player + live transcript sync")
     body(pdf, "build_player_html returns a self-contained HTML+JS block (components.html). It loads "
               "the YouTube IFrame API; a JS loop polls the real playback time every 100 ms and "
@@ -412,10 +432,22 @@ def build():
               "the speech, so each caption LINE is now revealed at its real start time, like "
               "subtitles. When the transcript comes from Deepgram instead, it carries real per-word "
               "timestamps, so each individual word lights up exactly when spoken.")
+    body(pdf, "The sync works in BOTH directions: every 100 ms each word/row is shown if its time has "
+              "passed and hidden if not, so seeking backwards hides lines that haven't been spoken "
+              "yet (no spoilers). Elements are cached once instead of looked up by id on every tick, "
+              "and the transcript JSON is escaped before going into the inline <script>, so a "
+              "caption containing '</script>' can't break the page.")
     h2(pdf, "Visual Timeline, summary, chat, export")
     bullets(pdf, [
-        "Visual Timeline: separate searchable panel, auto-expanded for visuals-only videos.",
-        "Summary + chat live in an st.fragment so only that part re-runs — the video never reloads.",
+        "Visual Timeline: separate searchable panel, auto-expanded for visuals-only videos. If "
+        "Gemini returned nothing, a note says so instead of silently hiding the panel.",
+        "Summary + chat live in an st.fragment so only that part re-runs. NOTE: a bare st.rerun() "
+        "defaults to scope='app' and re-runs the WHOLE page; the chat uses "
+        "st.rerun(scope='fragment') (with a safe fallback) so the player isn't touched.",
+        "The AI summary is rendered with native st.markdown (bold, nested bullets) and never as raw "
+        "HTML, so model output can't inject markup. The video title is HTML-escaped too.",
+        "If a playlist video fails to load, the error stays visible with a 'Skip → next in "
+        "playlist' button, so one bad video never strands the user.",
         "Export posts the data to /api/export_notes and offers the PDF via st.download_button. "
         "'Up to pause point' reads the LIVE pause time from the backend, and the file is named "
         "after the video title.",
@@ -439,7 +471,8 @@ def build():
     h2(pdf, "Flow D — Export Study Notes (PDF)")
     bullets(pdf, [
         "Pick scope, click Generate. 'Up to pause point' uses the live backend pause time.",
-        "Backend runs IN PARALLEL: (a) Groq writes notes JSON; (b) download video + ffmpeg frames.",
+        "Backend thins the visual moments (max 40), then runs IN PARALLEL: (a) Groq writes notes "
+        "JSON; (b) download video + ffmpeg frames. Same list for both → one screenshot per section.",
         "fpdf2 assembles the PDF; bytes streamed back as a download named after the video title.",
     ])
 
@@ -455,9 +488,14 @@ def build():
               "produces something useful.")
     h2(pdf, "Respecting free-tier limits")
     bullets(pdf, [
-        "Gemini: ~20 vision requests/day per model. Swap GEMINI_VISION_MODEL for a fresh quota.",
-        "Groq: 12k tokens/minute. The notes request is trimmed to fit.",
+        "Gemini: ~20 vision requests/day per model. Swap GEMINI_VISION_MODEL for a fresh quota. "
+        "Transient 503 'high demand' errors are retried; quota errors are not.",
+        "Groq: 12k tokens/minute. Notes are capped at 40 moments, so the request always fits.",
     ])
+    h2(pdf, "Cleanup on failure")
+    body(pdf, "Temporary files are removed in finally-blocks: downloaded audio, Deepgram chunk "
+              "folders and the downloaded video are deleted even when a step fails, and the Gemini "
+              "task is cancelled if the transcript fails — so errors don't leak disk or API calls.")
 
     # ---------------- Phase 10 (NEW: dedicated performance/latency) ----------------
     pdf.add_page()
@@ -494,7 +532,12 @@ def build():
         "test_notes_service.py — frame de-dup/cap, PDF builder returns valid bytes.",
         "test_transcribe_api.py / test_export_notes_api.py — endpoints with services mocked.",
         "test_youtube_video.py — clean-URL + noplaylist behaviour.",
+        "test_caption_service.py — original-language selection and mislabelled-track skipping.",
+        "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
+        "Gemini 503 retry (and no retry on quota), JS-runtime detection, Deepgram temp cleanup.",
     ])
+    body(pdf, "48 tests in total, all passing. Real-network behaviour (YouTube, Gemini, Groq) is "
+              "checked by hand against a running backend.")
 
     # ---------------- Phase 12 (Run) ----------------
     pdf.add_page()
@@ -504,7 +547,11 @@ def build():
               "venv\\Scripts\\activate\n"
               "pip install -r requirements.txt\n"
               "# Install ffmpeg; ensure 'ffmpeg' & 'ffprobe' on PATH\n"
-              "# Create backend/.env: DEEPGRAM_API_KEY, GROQ_API_KEY, GEMINI_API_KEY")
+              "# Install Node.js (or deno) - yt-dlp needs a JS runtime for downloads\n"
+              "# Create backend/.env: DEEPGRAM_API_KEY, GROQ_API_KEY, GEMINI_API_KEY\n"
+              "\n"
+              "# Later, keep the downloader current (old yt-dlp => HTTP 403):\n"
+              "pip install -U \"yt-dlp[default]\"")
     h2(pdf, "Run it (two terminals)")
     code(pdf, "# Terminal 1 (backend)\n"
               "python -m uvicorn backend.main:app --host 0.0.0.0 --port 8011\n"
@@ -528,7 +575,8 @@ def build():
         ("Backend / Frontend", "Backend = server doing the work; Frontend = the UI you see."),
         ("JSON", "Text format (key: value) used to send data between frontend and backend."),
         ("Pydantic model", "A class that defines and validates the shape of JSON data."),
-        ("LLM", "Large Language Model (Groq's Llama) — writes summaries and answers."),
+        ("LLM", "Large Language Model (on Groq, default gpt-oss-120b) — writes summaries and answers."),
+        ("JS runtime", "Node.js / deno / bun — lets yt-dlp run YouTube's signature challenge so downloads aren't refused with 403."),
         ("RAG", "Answering using ONLY provided context, so the AI can't invent facts."),
         ("STT", "Speech-To-Text — turning spoken audio into written words (Deepgram)."),
         ("Vision model", "An AI that can 'see' video/images (Gemini) and describe them."),
@@ -616,8 +664,27 @@ def build():
     qa(pdf, "How did you fix the sparse-notes-and-missing-images problem?",
        "I stopped trusting the LLM for structure. I build the sections DETERMINISTICALLY from the "
        "real visual moments (exact timestamps), and only ask the LLM to ENRICH each one BY INDEX "
-       "with a heading and a teaching note. Now there's one section per real moment, timestamps are "
-       "exact, and every screenshot embeds.")
+       "with a heading and a teaching note. Now there's one section per real moment and the "
+       "timestamps are exact. (A later refinement — see the cap question below — made sure every "
+       "section really gets its own screenshot.)")
+    qa(pdf, "With 53 visual moments, some sections still had no screenshot and others showed a "
+            "neighbouring slide. Why?",
+       "Frame extraction was capped at 40 and sampled evenly, but the notes still had one section per "
+       "moment. So 7 of 53 sections had no frame within tolerance and 6 borrowed the nearest "
+       "(wrong) one. Fix: thin the moments ONCE in the backend (drop <1s duplicates, sample evenly to "
+       "40) and feed that same list to both the Groq notes and the frame extractor. Sections and "
+       "screenshots are now 1:1 — I verified 40 sections with 40 embedded images. It also shrinks "
+       "the Groq request, which removes the token-limit risk on long videos.")
+    qa(pdf, "The PDF came out text-only — screenshots silently never appeared. What was wrong?",
+       "Every video download got HTTP 403, though metadata and captions worked (which hid the "
+       "problem). The export is deliberately best-effort, so it swallowed the error and produced a "
+       "text-only PDF. Root cause: YouTube stream URLs need a signature challenge solved by a JS "
+       "runtime plus yt-dlp's solver script. The machine had an OLD yt-dlp whose bundled solver "
+       "crashed under Node 24 (addOnDisposeCallback is not a function) — even though the project's "
+       "requirements already asked for a newer one. Fix: upgrade to yt-dlp[default] (pinned in both "
+       "requirements files) and auto-detect deno/node/bun in code. Lesson: my first fix (just "
+       "enabling the runtime) did NOT work — I only found the real cause by reading yt-dlp's "
+       "verbose output and testing each hypothesis.")
 
     pdf.add_page()
     qa(pdf, "The notes just described the screen ('an image appears'). How did you make them teach?",
@@ -627,7 +694,39 @@ def build():
     qa(pdf, "A long video's notes request hit Groq's 12k-tokens-per-minute limit (HTTP 413). Fix?",
        "I trimmed the per-moment narration sent to the model and lowered max_tokens so the whole "
        "request stays under the free-tier limit; if it still fails, it falls back to using the raw "
-       "narration as the note.")
+       "narration as the note. Trimming alone didn't scale with the NUMBER of moments, so the backend "
+       "now also caps the moments at 40 before the request is built.")
+    qa(pdf, "Summary, chat and notes suddenly all failed with a 404 'model_not_found'. Why?",
+       "Groq retired llama-3.3-70b-versatile for this key. The model name was also pinned in "
+       ".env, which overrides the code default — so changing only the default would not have helped "
+       "locally. Fix: new default openai/gpt-oss-120b in code, README and .env.example, and the pinned "
+       "value updated in .env. I found the replacement by listing the models the key can actually "
+       "use. Lesson: model names are configuration with an expiry date, and the server's .env needs "
+       "the same change.")
+    qa(pdf, "The AI summary showed raw '**' and '- ' characters. Why, and is there a security angle?",
+       "The summary was glued into an HTML string with unsafe_allow_html, and Markdown isn't parsed "
+       "inside a raw HTML block — so the model's bold and bullets showed literally. It was also "
+       "unescaped model output inside HTML. Fix: render it with native st.markdown (no "
+       "unsafe_allow_html) inside a bordered container; the video title is HTML-escaped. Streamlit "
+       "strips <script>, but unescaped model/title text could still inject layout or links.")
+    qa(pdf, "On the deployed site two people used it at once. What could go wrong?",
+       "The 'where did you pause' value was ONE global variable on the server, so user B's pause "
+       "overwrote user A's — A's summary or 'Up to pause point' export would silently use B's time. "
+       "Fix: the browser session gets a random id; the player and the UI send it with every "
+       "set/get, and the backend stores a dict of session → time, bounded to 500 entries with the "
+       "oldest evicted.")
+    qa(pdf, "You seek backwards in the video — what happened to the live transcript?",
+       "It kept showing lines that hadn't been spoken yet, because the JS only ever added "
+       "'visible' classes and never removed them. Fix: every tick sets each word/row to the state "
+       "for the current time in both directions, using cached elements instead of 1000s of "
+       "getElementById calls. I validated it by running the generated script in Node with a fake "
+       "DOM: t=5 → rows 1,1,0; t=8 → 1,1,1; seek back to t=2 → 1,0,0; t=0.5 → none.")
+    qa(pdf, "The code comment said chat only re-runs a fragment, but the whole page was re-running. "
+            "How?",
+       "st.rerun() defaults to scope='app' — even when called from inside an st.fragment. The fix is "
+       "st.rerun(scope='fragment'), but that raises if the fragment is running as part of a "
+       "full-app rerun, so it is wrapped in a helper that falls back to a normal rerun. My own test "
+       "run caught that exception before it could reach users.")
     qa(pdf, "The 'Up to pause point' export returned the WHOLE video even though you'd paused. Why?",
        "The export button read st.session_state.pause_time, which is only populated AFTER clicking "
        "'Get AI Summary'. Paused-then-exported sent 0, and the backend treats 0 as 'no pause → whole "
@@ -651,8 +750,12 @@ def build():
        "radio-mix URL silently downloading a DIFFERENT video (fixed with a clean URL + noplaylist); "
        "(3) the LLM inventing timestamps that broke image embedding (fixed by anchoring sections to "
        "real moments); (4) the live transcript drifting (fixed with phrase-level reveal); and (5) "
-       "'Up to pause point' ignoring the pause (fixed by reading the live backend pause time). Almost "
-       "all were 'it runs but produces subtly wrong output' bugs — the hardest kind.")
+       "'Up to pause point' ignoring the pause (fixed by reading the live backend pause time); (6) "
+       "the silent text-only PDF — an outdated yt-dlp solver giving 403 on every download, hidden "
+       "by best-effort error handling; and (7) a retired Groq model pinned in .env. Almost all were "
+       "'it runs but produces subtly wrong output' bugs — the hardest kind. The common cure: "
+       "reproduce against the real service, read the verbose logs, test one hypothesis at a time, "
+       "and don't trust a fix until it's verified end to end.")
     body(pdf, "That's the whole project — the why, the architecture, every service, the frontend, the "
               "flows, the performance story, the concepts, the tests, the run commands, and the "
               "interview story. Re-read any phase as needed.")
