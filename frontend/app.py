@@ -12,6 +12,9 @@ import re
 import uuid
 from html import escape as html_escape
 from dotenv import load_dotenv
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # find view_helpers however it's launched
+from view_helpers import clock, moments_up_to, transcript_blocks, transcript_html, transcript_text
 
 # Load .env from the frontend/ directory (same folder as this file)
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -1435,17 +1438,44 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
         # Auto-expand when the video has no spoken transcript, so a visuals-only
         # video surfaces its content instead of looking empty.
         _no_speech = not st.session_state.transcript_data
-        with st.expander(
-            f"📺 Visual Timeline ({len(st.session_state.visual_segments)} moments)",
-            expanded=_no_speech,
-        ):
-            vt_query = st.text_input(
-                "Search what's on screen",
-                key="visual_search",
-                placeholder="e.g. diagram, Newton, code...",
-                label_visibility="collapsed",
-            )
-            render_visual_timeline(st.session_state.visual_segments, vt_query)
+
+        # A fragment that re-checks the pause point every few seconds, so the
+        # timeline follows the player without rerunning the page (or the video).
+        # Moments after the pause point are hidden (no spoilers) unless the
+        # viewer ticks the box; a visuals-only video starts with everything shown.
+        @st.fragment(run_every="3s")
+        def visual_timeline_panel():
+            _all = st.session_state.visual_segments
+            _pause = backend_get_pause()
+            with st.expander("📺 Visual Timeline", expanded=_no_speech):
+                _show_all = st.checkbox(
+                    "Show the whole video (may include spoilers)",
+                    value=_no_speech,
+                    key=f"vt_all_{st.session_state.video_id}",
+                )
+                _visible = moments_up_to(_all, _pause, _show_all)
+                if _show_all:
+                    st.caption(f"{len(_all)} moments in the whole video.")
+                elif _pause and _pause > 0:
+                    st.caption(
+                        f"Showing {len(_visible)} of {len(_all)} moments, up to your pause "
+                        f"point ({clock(_pause)}). Later moments are hidden."
+                    )
+                else:
+                    st.caption(
+                        f"{len(_all)} moments found. ⏸️ Pause the video to see what has "
+                        "appeared on screen up to that point."
+                    )
+                if _visible:
+                    vt_query = st.text_input(
+                        "Search what's on screen",
+                        key="visual_search",
+                        placeholder="e.g. diagram, Newton, code...",
+                        label_visibility="collapsed",
+                    )
+                    render_visual_timeline(_visible, vt_query)
+
+        visual_timeline_panel()
         st.markdown('<div class="custom-divider"></div>', unsafe_allow_html=True)
     else:
         st.caption(
@@ -1669,19 +1699,48 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
 
     # Full transcript expander — below the chatbot
     st.markdown('<div class="custom-divider"></div>', unsafe_allow_html=True)
-    with st.expander("📄 Full Transcript Text", expanded=False):
-        if st.session_state.transcript_data:
-            st.text_area(
-                "Complete transcript",
-                value=st.session_state.get("full_text", ""),
-                height=300,
-                label_visibility="collapsed",
+    # Readable timestamped paragraphs + a download button, limited to what the
+    # viewer has watched (up to the pause point) unless they opt in to the rest.
+    @st.fragment(run_every="3s")
+    def full_transcript_panel():
+        with st.expander("📄 Full Transcript Text", expanded=False):
+            if not st.session_state.transcript_data:
+                st.info(
+                    "🎬 This video has no spoken audio — its content is visual. "
+                    "See the **📺 Visual Timeline** above for what appears on screen."
+                )
+                return
+            _pause = backend_get_pause()
+            _show_all = st.checkbox(
+                "Show the whole transcript (may include spoilers)",
+                key=f"tr_all_{st.session_state.video_id}",
             )
-        else:
-            st.info(
-                "🎬 This video has no spoken audio — its content is visual. "
-                "See the **📺 Visual Timeline** above for what appears on screen."
+            _blocks = transcript_blocks(
+                st.session_state.transcript_data, _pause, _show_all
             )
+            if not _blocks:
+                st.caption("⏸️ Pause the video to read the transcript up to that point.")
+                return
+            if _show_all:
+                st.caption("Whole transcript, in 30-second paragraphs.")
+            else:
+                st.caption(
+                    f"Transcript up to your pause point ({clock(_pause)}), in "
+                    "30-second paragraphs."
+                )
+            st.markdown(transcript_html(_blocks), unsafe_allow_html=True)
+            _tname = re.sub(r'[\\/:*?"<>|]+', "", str(st.session_state.get("video_title") or "transcript"))
+            _tname = re.sub(r"\s+", " ", _tname).strip()[:80] or "transcript"
+            st.download_button(
+                "⬇️ Download transcript (.txt)",
+                data=transcript_text(_blocks),
+                file_name=f"Transcript - {_tname}.txt",
+                mime="text/plain",
+                key="dl_transcript_btn",
+                on_click="ignore",
+            )
+
+    full_transcript_panel()
 
 elif not st.session_state.is_loading:
     # Empty state
