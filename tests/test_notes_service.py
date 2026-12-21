@@ -1,6 +1,8 @@
 import base64
 import os
 
+import pytest
+
 from backend.services import notes_service as ns
 
 # 1x1 px PNG
@@ -151,3 +153,28 @@ def test_heading_stays_on_same_page_as_its_screenshot(monkeypatch, tmp_path):
     image_pages = [pages["image"][i] for i in range(n)]
     assert heading_pages == image_pages       # no heading stranded away from its screenshot
     assert max(image_pages) > 2               # and the document really did span pages
+
+
+# ── Hindi / Devanagari rendering ─────────────────────────────────────────────
+
+def test_devanagari_font_is_bundled_and_covers_the_block():
+    from fontTools.ttLib import TTFont
+    from backend.services import notes_service as ns
+    assert os.path.exists(ns._DEVA_FONT_PATH)
+    cmap = TTFont(ns._DEVA_FONT_PATH).getBestCmap()
+    assert sum(1 for cp in range(0x0900, 0x0980) if cp in cmap) >= 100
+
+
+def test_hindi_text_survives_in_pdf(tmp_path):
+    """Hindi words in the title / notes must reach the PDF (they used to vanish)."""
+    fitz = pytest.importorskip("fitz")   # PyMuPDF is a dev-only tool; skip if absent
+    from backend.services.notes_service import build_study_notes_pdf
+    notes = {"title": "Study Notes", "key_takeaways": ["Hindi: गोहाना पिज़्ज़ा"],
+             "sections": [{"timestamp": 5.0, "heading": "हरियाणा", "note": "Gohana. दिल्ली"}]}
+    pdf = build_study_notes_pdf(notes, {}, {"title": "Pizza के मुँह | Pitches", "video_id": "x"}, "Whole video")
+    p = tmp_path / "h.pdf"
+    p.write_bytes(pdf)
+    text = fitz.open(str(p)).load_page(0).get_text()
+    assert "Pitches" in text and "Gohana" in text           # Latin still fine
+    deva = [c for c in text if "\u0900" <= c <= "\u097f"]
+    assert len(deva) >= 15, f"Hindi text was dropped: {text!r}"

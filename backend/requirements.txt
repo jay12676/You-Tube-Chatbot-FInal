@@ -9,3 +9,4 @@ groq
 youtube-transcript-api
 google-genai
 fpdf2
+uharfbuzz

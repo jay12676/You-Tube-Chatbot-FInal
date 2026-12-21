@@ -13,6 +13,9 @@ import subprocess
 # backend/services/notes_service.py → project root is three dirs up.
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _FONT_PATH = os.path.join(_ROOT, "assets", "fonts", "DejaVuSans.ttf")
+# DejaVu has no Devanagari (Hindi/Marathi), so Noto Sans Devanagari (SIL OFL, see
+# assets/fonts/NotoSansDevanagari-OFL.txt) is used as a fallback for those characters.
+_DEVA_FONT_PATH = os.path.join(_ROOT, "assets", "fonts", "NotoSansDevanagari-Regular.ttf")
 
 _PURPLE = (124, 58, 237)
 _DARK = (30, 30, 30)
@@ -123,6 +126,20 @@ def _nearest_frame(frames: dict, ts: float, tol: float = 2.5) -> str | None:
     return None
 
 
+def _enable_indic_support(pdf) -> None:
+    """Let Hindi/Devanagari text render: fallback font + complex-script shaping.
+
+    Best effort — if the font file or the shaping library (uharfbuzz) is missing,
+    the PDF still builds (Latin text is unaffected; Devanagari just stays blank).
+    """
+    try:
+        pdf.add_font("NotoDeva", "", _DEVA_FONT_PATH)
+        pdf.set_fallback_fonts(["NotoDeva"])
+        pdf.set_text_shaping(True)   # joins letters/vowel signs correctly; needs uharfbuzz
+    except Exception:
+        pass
+
+
 def build_study_notes_pdf(notes: dict, frames: dict, video_meta: dict, scope_label: str) -> bytes:
     """
     Build the study-pack PDF and return its bytes.
@@ -140,6 +157,7 @@ def build_study_notes_pdf(notes: dict, frames: dict, video_meta: dict, scope_lab
 
     pdf = FPDF()
     pdf.add_font("DejaVu", "", _FONT_PATH)
+    _enable_indic_support(pdf)
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
