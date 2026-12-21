@@ -274,6 +274,7 @@ def build():
         ("Groq (gpt-oss-120b)", "The LLM: writes summaries, answers chat, generates study notes. Very fast. The model is configurable (GROQ_MODEL) because Groq retires models over time."),
         ("Google Gemini (flash)", "The VISION model: 'watches' the video and describes what's on screen."),
         ("fpdf2", "Builds the PDF study pack in pure Python."),
+        ("uharfbuzz", "Text shaping: joins Hindi/Devanagari letters and vowel signs correctly in the PDF."),
         ("ffmpeg", "Splits audio into chunks (Deepgram) and grabs frame screenshots (notes)."),
         ("pytest", "Runs the automated tests."),
     ]
@@ -303,7 +304,8 @@ def build():
          "    notes_service.py      ffmpeg frames + PDF study-pack builder\n"
          "frontend/\n"
          "  app.py                  Streamlit UI (player, timeline, chat, export)\n"
-         "assets/fonts/DejaVuSans.ttf   Unicode font bundled for PDFs\n"
+         "assets/fonts/DejaVuSans.ttf   Unicode font bundled for PDFs (Latin etc.)\n"
+         "assets/fonts/NotoSansDevanagari-*   Hindi fallback font + its OFL license\n"
          "downloads/                Temp audio/video (auto-deleted)\n"
          ".env                      Secret API keys (never committed)")
     h2(pdf, "Configuration: the .env file")
@@ -412,7 +414,10 @@ def build():
     body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual timestamp. "
               "build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
               "section per moment — heading, the matching screenshot, and the teaching note — using "
-              "the bundled Unicode font so non-Latin transcripts render.")
+              "the bundled Unicode font. Hindi/Devanagari text (DejaVu has no such glyphs) falls back to a "
+              "bundled Noto Sans Devanagari font, with text shaping (uharfbuzz) so joined letters "
+              "(conjuncts) and vowel signs render correctly; if the font or library is missing the PDF "
+              "still builds.")
     body(pdf, "Two layout/quality details: (1) before drawing each section it measures the heading, "
               "the screenshot (from the image's real aspect ratio) and the first lines of the note, "
               "and starts a NEW PAGE if they won't fit together — otherwise a heading is stranded at "
@@ -553,7 +558,8 @@ def build():
         "test_vision_service.py — parsing, URL normalisation, graceful-empty.",
         "test_groq_visual.py / test_groq_notes.py — context blending and note anchoring.",
         "test_notes_service.py — frame de-dup/cap, PDF builder returns valid bytes, blank-frame "
-        "retry, and 'heading stays on the same page as its screenshot'.",
+        "retry, 'heading stays on the same page as its screenshot', and Hindi text surviving into "
+        "the PDF (that last one skips if PyMuPDF is not installed).",
         "test_transcribe_api.py / test_export_notes_api.py — endpoints with services mocked.",
         "test_youtube_video.py — clean-URL + noplaylist behaviour, and playlist handling "
         "(skip unavailable entries, accurate error messages).",
@@ -563,7 +569,7 @@ def build():
         "test_view_helpers.py — spoiler limits for the timeline and transcript, paragraph merging, "
         "HTML escaping, timestamped .txt output.",
     ])
-    body(pdf, "62 tests in total, all passing. Real-network behaviour (YouTube, Gemini, Groq) is "
+    body(pdf, "63 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network behaviour (YouTube, Gemini, Groq) is "
               "checked by hand against a running backend.")
 
     # ---------------- Phase 12 (Run) ----------------
@@ -753,10 +759,21 @@ def build():
        "video iframe sits outside it and isn't touched. Verified headlessly (no pause: nothing "
        "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). Not "
        "verified: how the 3-second refresh feels in a real browser.")
+    qa(pdf, "Hindi words vanished from the exported PDF. Why, and how did you fix it?",
+       "I loaded a Hindi Shark Tank video and exported its notes: the cover's 'Video:' line (the "
+       "YouTube title) lost every Hindi word and Hindi in notes came out blank, with no error. Cause: "
+       "the bundled DejaVu Sans font contains 0 of the 128 Devanagari glyphs, and fpdf2 silently "
+       "skips characters a font lacks — so the claim that the bundled font handles non-Latin "
+       "transcripts was wrong for Indic scripts. Fix: bundle Noto Sans Devanagari (SIL Open Font "
+       "License; license file included) as a FALLBACK font, so Latin stays in DejaVu and only Hindi "
+       "characters use Noto, and turn on text shaping (uharfbuzz) because Devanagari letters and "
+       "vowel signs must be joined, not drawn side by side. It is best-effort: if the font file or "
+       "library is missing the PDF still builds. Verified on a rendered test page and on a real "
+       "export of that video (the Hindi title now appears intact); a regression test fails when the "
+       "fix is switched off.")
     qa(pdf, "Any known limitations left?",
-       "Honest list: (1) the PDF's bundled font (DejaVu Sans) has no Devanagari glyphs, so Hindi "
-       "words in a video title or in the notes come out blank in the exported PDF — English text "
-       "and screenshots are fine; the fix would be bundling a Devanagari font. (2) Gemini's "
+       "Honest list: (1) the PDF font covers Latin and Devanagari only — other scripts (Tamil, "
+       "Arabic, CJK...) would still drop out; each would need its own fallback font. (2) Gemini's "
        "timestamps can be a second or two off, so a note may describe a neighbouring frame. "
        "(3) Music tags like [♪♪♪] appear in captions. (4) st.components.v1.html is deprecated "
        "(still works in the installed Streamlit). (5) The no-caption path (audio + Deepgram) was "
