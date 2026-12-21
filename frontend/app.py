@@ -1657,10 +1657,14 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
         if st.session_state.chatbot_active and st.session_state.summary:
             st.markdown("#### 💬 Ask Doubts About This Video")
 
-            # Show previous messages
-            for msg in st.session_state.chat_history:
-                with st.chat_message(msg["role"]):
-                    st.write(msg["content"])
+            # Messages live in their own container, created BEFORE the input box, so
+            # a new question can be drawn straight away (in the right place, above
+            # the input) instead of only after the answer comes back.
+            msgs = st.container()
+            with msgs:
+                for msg in st.session_state.chat_history:
+                    with st.chat_message(msg["role"]):
+                        st.write(msg["content"])
 
             # Input — only this fragment reruns on submit, video is untouched
             user_question = st.chat_input("Type your question here...")
@@ -1668,22 +1672,31 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             if user_question:
                 st.session_state.chat_history.append({"role": "user", "content": user_question})
 
-                with st.spinner("Thinking..."):
-                    try:
-                        resp = requests.post(
-                            f"{BACKEND_URL}/api/chat",
-                            json={
-                                "question": user_question,
-                                "segments": st.session_state.transcript_data,
-                                "pause_time": float(st.session_state.pause_time),
-                                "chat_history": st.session_state.chat_history[:-1],
-                                "visual_segments": st.session_state.get("visual_segments", []),
-                            },
-                            timeout=60,
-                        )
-                        answer = resp.json()["answer"] if resp.status_code == 200 else f"Error: {resp.json().get('detail','')}"
-                    except Exception as e:
-                        answer = f"Could not connect to backend: {str(e)}"
+                # Show the question immediately, with a "thinking" bubble under it.
+                with msgs:
+                    with st.chat_message("user"):
+                        st.write(user_question)
+                    with st.chat_message("assistant"):
+                        st.write("⏳ Thinking…")
+
+                # Nothing that draws on screen sits between the slow request and
+                # saving its answer, so the answer is never lost if the page is
+                # asked to refresh while we wait.
+                try:
+                    resp = requests.post(
+                        f"{BACKEND_URL}/api/chat",
+                        json={
+                            "question": user_question,
+                            "segments": st.session_state.transcript_data,
+                            "pause_time": float(st.session_state.pause_time),
+                            "chat_history": st.session_state.chat_history[:-1],
+                            "visual_segments": st.session_state.get("visual_segments", []),
+                        },
+                        timeout=60,
+                    )
+                    answer = resp.json()["answer"] if resp.status_code == 200 else f"Error: {resp.json().get('detail','')}"
+                except Exception as e:
+                    answer = f"Could not connect to backend: {str(e)}"
 
                 st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 # Rerun only this fragment — video player is untouched.
