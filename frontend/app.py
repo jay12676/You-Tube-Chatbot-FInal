@@ -371,6 +371,17 @@ st.markdown("""
         font-size: 10px; padding: 2px 5px; border-radius: 4px;
     }
     .pl-badge-playing { background: rgba(99,102,241,0.85) !important; }
+
+    /* The Visual Timeline / Full Transcript panels quietly refresh themselves to
+       follow the pause point. Streamlit dims anything that is mid-refresh, which
+       showed up as the panels flickering between faded and sharp — so keep these
+       two panels at full opacity while they refresh. */
+    [class*="st-key-live_panel"],
+    [class*="st-key-live_panel"] *,
+    [data-stale="true"]:has([class*="st-key-live_panel"]) {
+        opacity: 1 !important;
+        transition: none !important;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -1440,15 +1451,15 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
         # video surfaces its content instead of looking empty.
         _no_speech = not st.session_state.transcript_data
 
-        # A fragment that re-checks the pause point every few seconds, so the
+        # A fragment that re-checks the pause point every 5 seconds, so the
         # timeline follows the player without rerunning the page (or the video).
         # Moments after the pause point are hidden (no spoilers) unless the
         # viewer ticks the box; a visuals-only video starts with everything shown.
-        @st.fragment(run_every="3s")
+        @st.fragment(run_every="5s")
         def visual_timeline_panel():
             _all = st.session_state.visual_segments
             _pause = backend_get_pause()
-            with st.expander("📺 Visual Timeline", expanded=_no_speech):
+            with st.container(key="live_panel_vt"), st.expander("📺 Visual Timeline", expanded=_no_speech):
                 _show_all = st.checkbox(
                     "Show the whole video (may include spoilers)",
                     value=_no_speech,
@@ -1715,9 +1726,9 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
     st.markdown('<div class="custom-divider"></div>', unsafe_allow_html=True)
     # Readable timestamped paragraphs + a download button, limited to what the
     # viewer has watched (up to the pause point) unless they opt in to the rest.
-    @st.fragment(run_every="3s")
+    @st.fragment(run_every="5s")
     def full_transcript_panel():
-        with st.expander("📄 Full Transcript Text", expanded=False):
+        with st.container(key="live_panel_tr"), st.expander("📄 Full Transcript Text", expanded=False):
             if not st.session_state.transcript_data:
                 st.info(
                     "🎬 This video has no spoken audio — its content is visual. "
