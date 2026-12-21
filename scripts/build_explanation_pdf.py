@@ -384,6 +384,13 @@ def build():
               "Always uses a CLEAN url + noplaylist so a radio-mix URL can't pull a different video.")
     code(pdf, "clean_url = f'https://www.youtube.com/watch?v={video_id}'\n"
               "ydl_opts = { ..., 'noplaylist': True, 'js_runtimes': {'node': {}} }")
+    body(pdf, "Playlists: extract_playlist_info lists every entry without downloading. Private, "
+              "deleted or unavailable videos come back with NO title and NO duration (or a "
+              "'[Private video]' placeholder), so they are skipped and counted — the response "
+              "carries a 'skipped' number and the UI says how many were left out. Failures give an "
+              "accurate message: the 'auto-mix/radio' text is only used for real RD lists; any other "
+              "unloadable list says to check the link and that the playlist is public; and a list "
+              "with nothing playable says so.")
     body(pdf, "Metadata and captions work without any special setup, but downloading the actual "
               "video/audio stream needs yt-dlp to solve YouTube's signature challenge. That takes an "
               "up-to-date yt-dlp[default] (which ships the solver) AND a JavaScript runtime. The "
@@ -406,6 +413,13 @@ def build():
               "build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
               "section per moment — heading, the matching screenshot, and the teaching note — using "
               "the bundled Unicode font so non-Latin transcripts render.")
+    body(pdf, "Two layout/quality details: (1) before drawing each section it measures the heading, "
+              "the screenshot (from the image's real aspect ratio) and the first lines of the note, "
+              "and starts a NEW PAGE if they won't fit together — otherwise a heading is stranded at "
+              "the bottom of one page with its screenshot on the next. (2) extract_frames checks each "
+              "grabbed frame; a solid black/white frame (a fade-in at 0:00, a cut) is re-grabbed 1, 2 "
+              "and 3 seconds later, and if every try is blank the first frame is kept so the section "
+              "still has an image.")
     body(pdf, "Before notes and frames are built, main.py THINS the visual moments (drop any <1s "
               "after the previous one, then sample evenly down to at most 40). The same thinned list "
               "feeds both the Groq notes and the screenshots, so every section has exactly its own "
@@ -447,7 +461,8 @@ def build():
         "The AI summary is rendered with native st.markdown (bold, nested bullets) and never as raw "
         "HTML, so model output can't inject markup. The video title is HTML-escaped too.",
         "If a playlist video fails to load, the error stays visible with a 'Skip → next in "
-        "playlist' button, so one bad video never strands the user.",
+        "playlist' button, so one bad video never strands the user. A playlist panel also notes "
+        "how many private/deleted videos were skipped when it loaded.",
         "Export posts the data to /api/export_notes and offers the PDF via st.download_button. "
         "'Up to pause point' reads the LIVE pause time from the backend, and the file is named "
         "after the video title.",
@@ -529,14 +544,16 @@ def build():
     bullets(pdf, [
         "test_vision_service.py — parsing, URL normalisation, graceful-empty.",
         "test_groq_visual.py / test_groq_notes.py — context blending and note anchoring.",
-        "test_notes_service.py — frame de-dup/cap, PDF builder returns valid bytes.",
+        "test_notes_service.py — frame de-dup/cap, PDF builder returns valid bytes, blank-frame "
+        "retry, and 'heading stays on the same page as its screenshot'.",
         "test_transcribe_api.py / test_export_notes_api.py — endpoints with services mocked.",
-        "test_youtube_video.py — clean-URL + noplaylist behaviour.",
+        "test_youtube_video.py — clean-URL + noplaylist behaviour, and playlist handling "
+        "(skip unavailable entries, accurate error messages).",
         "test_caption_service.py — original-language selection and mislabelled-track skipping.",
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
         "Gemini 503 retry (and no retry on quota), JS-runtime detection, Deepgram temp cleanup.",
     ])
-    body(pdf, "48 tests in total, all passing. Real-network behaviour (YouTube, Gemini, Groq) is "
+    body(pdf, "55 tests in total, all passing. Real-network behaviour (YouTube, Gemini, Groq) is "
               "checked by hand against a running backend.")
 
     # ---------------- Phase 12 (Run) ----------------
@@ -685,6 +702,33 @@ def build():
        "requirements files) and auto-detect deno/node/bun in code. Lesson: my first fix (just "
        "enabling the runtime) did NOT work — I only found the real cause by reading yt-dlp's "
        "verbose output and testing each hypothesis.")
+    qa(pdf, "Half the section headings in the PDF sat at the bottom of a page, away from their "
+            "screenshot. How did you find that and fix it?",
+       "The checks all passed — 40 sections, 40 screenshots — so the bug was invisible to counting. "
+       "I rendered the pages to images and LOOKED at them, then measured it: 20 of 40 headings were "
+       "stranded. fpdf2 breaks pages automatically wherever the text runs out, with no idea that a "
+       "heading and its image belong together. Fix: measure each section first (heading + the image's "
+       "real height from its aspect ratio + about three lines of note) and call add_page() when it "
+       "won't fit. Result: 0 of 40 stranded, and a regression test records which page each heading "
+       "and image lands on — I confirmed it FAILS on the old code, so it really guards the bug. The "
+       "trade-off is some white space at page bottoms.")
+    qa(pdf, "The first screenshot in the PDF was a black rectangle. Why, and what about other blank "
+            "frames?",
+       "The first moment is at 0:00 and many videos fade in from black, so ffmpeg grabbed a solid "
+       "black frame. Fix: after each grab, check whether the image is one flat colour (tiny "
+       "grayscale copy, very low spread, nearly black or nearly white). If so, try again 1, 2 and 3 "
+       "seconds later; if every try is blank, keep the first so the section still has an image. That "
+       "also handles black cuts mid-video. Note the frame stays keyed to the moment's own timestamp, "
+       "so it still matches its section.")
+    qa(pdf, "One bad playlist entry made the whole playlist fail to load. What happened?",
+       "In a real playlist, 5 of 19 entries were private/deleted videos that yt-dlp returns with "
+       "title None and duration None. Pydantic requires a string title, so one such entry failed "
+       "validation for the whole response — and the user saw a pydantic message, or the misleading "
+       "'it may be a radio mix' text. Fix: skip entries that are placeholders or have neither title "
+       "nor duration, keep entries that merely lack a title as 'Untitled video', return a 'skipped' "
+       "count that the UI displays, and raise a specific error when nothing is playable. The "
+       "'radio mix' message is now only for real RD lists. Verified on that real playlist: 14 loaded, "
+       "5 skipped; a 47-video playlist still loads fully.")
 
     pdf.add_page()
     qa(pdf, "The notes just described the screen ('an image appears'). How did you make them teach?",
@@ -752,7 +796,9 @@ def build():
        "real moments); (4) the live transcript drifting (fixed with phrase-level reveal); and (5) "
        "'Up to pause point' ignoring the pause (fixed by reading the live backend pause time); (6) "
        "the silent text-only PDF — an outdated yt-dlp solver giving 403 on every download, hidden "
-       "by best-effort error handling; and (7) a retired Groq model pinned in .env. Almost all were "
+       "by best-effort error handling; (7) a retired Groq model pinned in .env; (8) one private "
+       "playlist entry breaking the whole playlist; and (9) PDF headings stranded from their "
+       "screenshots — found only by rendering and viewing the pages. Almost all were "
        "'it runs but produces subtly wrong output' bugs — the hardest kind. The common cure: "
        "reproduce against the real service, read the verbose logs, test one hypothesis at a time, "
        "and don't trust a fix until it's verified end to end.")
