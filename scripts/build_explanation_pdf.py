@@ -366,7 +366,10 @@ def build():
     bullets(pdf, [
         "/api/transcribe    — load a video: transcript + visual moments (from the saved copy "
         "when there is one; refresh=true forces a fresh run)",
-        "/api/summarize     — AI summary up to the pause point, fact-checked by default",
+        "/api/summarize     — AI summary up to the pause point (the app asks for it without "
+        "the check, and gets back the audit row's id)",
+        "/api/fact_check    — fact-check a summary that is already on screen; waits out Groq's "
+        "per-minute limit and adds the result to the summary's audit row",
         "/api/chat          — answer a question (RAG) plus the sources it used",
         "/api/audit, /api/audit/stats — the logged events and their totals; DELETE /api/audit "
         "clears the history",
@@ -453,6 +456,15 @@ def build():
               "(problems found but not locatable — summary kept as is) or skipped (any error — the "
               "summary is never lost). It uses low reasoning effort and retries once if Groq returns "
               "invalid JSON.")
+    body(pdf, "RATE LIMITS: Groq's free tier allows about 8,000 tokens per MINUTE for this model, and one "
+              "fact-checked summary of a few minutes of video needs about 10,000 — so the check is often "
+              "told '429, try again in 16s'. The check turns off the Groq library's own quiet retries "
+              "and handles this itself: it reads how long Groq asks it to wait (the retry-after header "
+              "or the 'try again in Xs' text), sleeps that long plus a second, and tries again — at "
+              "most 3 times, never more than ~65 s at once. A DAILY limit (requests or tokens per day) "
+              "is not waited for, because it resets hours later; the check is skipped with a plain "
+              "reason instead. A refused request is not counted as a request (Groq never processed "
+              "it), but the waiting time is counted as time taken.")
     h2(pdf, "6.6  notes_service.py")
     body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual timestamp. "
               "build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
@@ -549,9 +561,16 @@ def build():
         "Under each answer, a small sources box (its own st.iframe) lists '▶ 03:37' buttons. A click "
         "posts a 'yt_seek' message to the sibling frames; the player's script listens for it and "
         "calls player.seekTo(time). A picture icon marks a source that came from the screen, not speech.",
-        "Under the summary: a fact-check checkbox (on by default), a one-line result such as "
-        "'Fact-checked: 17 claims checked, 2 unsupported statements removed', and an expander "
-        "listing what was removed (and anything flagged but kept).",
+        "Summary in two steps: the summary is shown as soon as it is written, with "
+        "'Fact-checking the summary…' under it; then the same fragment calls /api/fact_check "
+        "and the result replaces that line — a one-line result such as 'Fact-checked: 17 claims "
+        "checked, 2 unsupported statements removed', and an expander listing what was removed (and "
+        "anything flagged but kept). A checkbox (on by default) turns the check off. The 'pending' "
+        "flag is cleared BEFORE the request, so an interrupted check is never sent twice.",
+        "Chat follows the LATEST pause: each question reads the live pause point from the "
+        "backend (falling back to the summary's), so after watching on and pausing again you can "
+        "ask about the new part without pressing 'Get AI Summary'. Each answer shows "
+        "'Based on the video up to 5:00' so you know what it used.",
         "When a video comes from its saved copy, a note says '⚡ Loaded from your saved copy (saved "
         "X ago)' next to a 'Re-transcribe' button that forces a fresh run.",
         "A link under the header opens pages/Audit_Trail.py: count boxes that add up to the "
@@ -588,9 +607,10 @@ def build():
     h2(pdf, "Flow B — Summary  /  Flow C — Chat")
     body(pdf, "On pause/question, the frontend sends segments + visuals (+ pause/history). "
               "groq_service builds the chronological spoken+visual context and asks Groq. Chat is "
-              "grounded ONLY in that context (RAG). The summary then goes through the fact-check; the "
-              "chat answer comes back with its sources. Both are logged to the audit trail with "
-              "timing and token counts.")
+              "grounded ONLY in that context (RAG). The summary is shown first, then fact-checked in "
+              "a second request whose result is added to the same audit row; the chat answer comes "
+              "back with its sources and uses the latest pause point. Both are logged to the audit "
+              "trail with timing, requests and token counts.")
     h2(pdf, "Flow D — Export Study Notes (PDF)")
     bullets(pdf, [
         "Pick scope, click Generate. 'Up to pause point' uses the live backend pause time.",
@@ -613,7 +633,10 @@ def build():
     bullets(pdf, [
         "Gemini: ~20 vision requests/day per model. Swap GEMINI_VISION_MODEL for a fresh quota. "
         "Transient 503 'high demand' errors are retried; quota errors are not.",
-        "Groq: 12k tokens/minute. Notes are capped at 40 moments, so the request always fits.",
+        "Groq (gpt-oss-120b, free tier): about 8,000 tokens per minute and 100 requests per day "
+        "(read from Groq's own x-ratelimit headers). Notes are capped at 40 moments so the request "
+        "fits; the fact-check waits out the per-minute limit instead of failing. Two summaries "
+        "within about a minute will still be slow, because the first used up that minute.",
     ])
     h2(pdf, "Cleanup on failure")
     body(pdf, "Temporary files are removed in finally-blocks: downloaded audio, Deepgram chunk "
@@ -682,19 +705,23 @@ def build():
         "test_groq_sources_factcheck.py — the SOURCES marker in every format seen from the real "
         "model (own line, inline, bold), and the fact-check: removal, partial removal, flagged, "
         "retry on bad JSON, never raising, and the Groq request count (chat 1, summary 2, "
-        "retried check 3, failed check still counted).",
+        "retried check 3, failed check still counted), and rate limits: reading Groq's 'try again "
+        "in Xs' hint, waiting then succeeding, giving up after 3 waits, never waiting for a daily "
+        "limit, and rebuilding the summary's context for a later check.",
         "test_cache_audit_api.py — cache hit, refresh, expiry, the 1-hour visual retry, a broken "
         "database not breaking transcribe, the audit/cache endpoints, Gemini tokens logged on "
-        "transcribe, captions and saved copies logged as free, and Deepgram minutes when there "
-        "are no captions.",
+        "transcribe, captions and saved copies logged as free, Deepgram minutes when there "
+        "are no captions, and a separate fact-check adding to the summary's audit row.",
         "test_vision_service.py — also Gemini's reported token counts (thinking tokens count "
         "as output), and Deepgram's reported audio length.",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "111 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
+    body(pdf, "118 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
-              "new features were also driven end to end in headless Chrome (19 of 19 checks passed).")
+              "new features were also driven end to end in headless Chrome (22 of 22 checks passed, "
+              "including: summary shown while its check is still running, the check result replacing "
+              "it, and a chat answer using a later pause at 5:00).")
 
     # ---------------- Phase 12 (Run) ----------------
     pdf.add_page()
@@ -1022,6 +1049,23 @@ def build():
        "but can't rewrite anything. Low reasoning effort plus one retry made it reliable at ~4 s "
        "(v1 took ~31 s). Honest limit: it catches some, not all — on one summary it removed "
        "'Recognized a gap: no pizza outlet in their hometown' but missed 'crowded market'.")
+    qa(pdf, "On long videos the fact-check kept saying 'skipped (RateLimitError)'. Why, and what did you do?",
+       "I read Groq's rate-limit headers: this model's free tier allows 8,000 tokens per minute and "
+       "100 requests per day. On 7 minutes of video, a summary plus its check took about 10,000 "
+       "tokens (about 8,000 sent, 2,000 written) — more than a minute's allowance — so the check "
+       "right after the summary was refused with 429. The Groq library quietly retried a "
+       "couple of times — which is why some summaries took 56–73 s — and then gave up. Two "
+       "changes: (1) the summary is now shown first and checked in a second request, so the user "
+       "reads it in ~3 s instead of waiting for both; (2) the check waits as long as Groq asks "
+       "(e.g. 16 s) and tries again, up to 3 times, but never waits for a daily limit. Verified "
+       "on the real API: the summary appeared after 3.7 s, the check waited 16 s, then removed 3 "
+       "unsupported statements — the same check had been skipped before. Honest limit: a second "
+       "summary within the same minute is itself slow; only a paid plan removes that.")
+    qa(pdf, "The chatbot answered about 3:52 even though I had watched on to 5:00. Why?",
+       "Chat used the pause point saved when 'Get AI Summary' was last pressed, not the live one. "
+       "Now each question reads the latest pause from the backend (the same value the player "
+       "stores on every pause), and each answer says 'Based on the video up to 5:00'. Tested in "
+       "the browser: summary at 3:52, pause again at 5:00, ask — the answer's note said 5:00.")
     qa(pdf, "Summaries were sometimes cut off mid-sentence. Why?",
        "gpt-oss-120b is a reasoning model: its hidden 'thinking' tokens count against max_tokens. "
        "At 1024 the thinking plus the summary didn't fit, so one ended at '- **Pitch'. Raising the "
