@@ -419,6 +419,10 @@ def build():
     h2(pdf, "6.3  youtube_service.py")
     body(pdf, "Metadata + audio download + low-res video download + playlist expansion via yt-dlp. "
               "Always uses a CLEAN url + noplaylist so a radio-mix URL can't pull a different video.")
+    body(pdf, "get_frame_stream_url: for study-notes screenshots it asks yt-dlp for the video's HLS "
+              "stream (480p or lower), which YouTube serves in chunks of a few seconds. ffmpeg can then "
+              "fetch only the chunk around each screenshot instead of the whole file. If there is no "
+              "such stream (or the lookup fails) it returns None and the caller downloads the video.")
     code(pdf, "clean_url = f'https://www.youtube.com/watch?v={video_id}'\n"
               "ydl_opts = { ..., 'noplaylist': True, 'js_runtimes': {'node': {}} }")
     body(pdf, "Playlists: extract_playlist_info lists every entry without downloading. Private, "
@@ -434,8 +438,10 @@ def build():
               "service auto-detects deno / node / bun and enables the first one found. Cookies and "
               "a proxy (YTDLP_COOKIES_B64 / YTDLP_PROXY) apply to playlists too.")
     h2(pdf, "6.4  vision_service.py (Gemini)")
-    body(pdf, "Sends the video URL to Gemini, gets JSON moments {timestamp, end, label, "
-              "description}. Robustness: URL normalisation, strict JSON parsing (MM:SS→seconds, drop "
+    body(pdf, "Sends the video URL to Gemini, gets JSON moments {timestamp, end, frame, label, "
+              "description}. 'frame' is the second inside the moment where the description is most "
+              "clearly visible; the study-notes screenshot is taken there, and it is ignored if it "
+              "falls outside its own moment. Robustness: URL normalisation, strict JSON parsing (MM:SS→seconds, drop "
               "bad rows, sort), retry on a transient Gemini 503 'high demand' (2s/5s/10s backoff — "
               "never on quota errors), and graceful empty [] on any other failure so it never "
               "breaks transcribe. When no visuals come back, the UI says so.")
@@ -468,7 +474,11 @@ def build():
               "reason instead. A refused request is not counted as a request (Groq never processed "
               "it), but the waiting time is counted as time taken.")
     h2(pdf, "6.6  notes_service.py")
-    body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual timestamp. "
+    body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual moment, 4 at a time, from "
+              "either the HLS stream (fast path) or a downloaded file (fallback). Each moment is "
+              "photographed at its 'frame' second when Gemini gave one (never past the pause point), "
+              "else at its start; a stalled stream chunk times out after 45 s. main.py downloads the "
+              "whole video only when the stream gives fewer than half the screenshots. "
               "build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
               "section per moment — heading, the matching screenshot, and the teaching note — using "
               "the bundled Unicode font. Text in other scripts (DejaVu has no such glyphs) falls back to "
@@ -668,7 +678,9 @@ def build():
               "so total time is the slower of the two, not their sum.")
     h2(pdf, "4) Notes ∥ frame-extraction overlap")
     body(pdf, "Exporting a study pack runs the Groq note-writing and the ffmpeg screenshot grabbing "
-              "in parallel, then assembles the PDF once both finish. Blocking calls are pushed off "
+              "in parallel, then assembles the PDF once both finish. Screenshots come from the chunked "
+              "stream, 4 at a time, instead of downloading the whole video first: on a 20-minute "
+              "video the export went from about 3 minutes to about 25 seconds. Blocking calls are pushed off "
               "the event loop with asyncio.to_thread so they truly overlap.")
     body(pdf, "Net effect: the user waits for the single slowest stage of each operation, not the "
               "sum of every stage.")
@@ -692,9 +704,11 @@ def build():
         "test_vision_service.py — parsing, URL normalisation, graceful-empty.",
         "test_groq_visual.py / test_groq_notes.py — context blending and note anchoring.",
         "test_notes_service.py — frame de-dup/cap, PDF builder returns valid bytes, blank-frame "
-        "retry, 'heading stays on the same page as its screenshot', and Hindi text surviving into "
-        "the PDF (that last one skips if PyMuPDF is not installed).",
-        "test_transcribe_api.py / test_export_notes_api.py — endpoints with services mocked.",
+        "retry, 'heading stays on the same page as its screenshot', screenshots taken at the "
+        "best second, a stalled stream keeping the frame it already has, and every script "
+        "surviving into the PDF (that last one skips if PyMuPDF is not installed).",
+        "test_transcribe_api.py / test_export_notes_api.py — endpoints with services mocked; the "
+        "export uses the stream, downloads only as a fallback, and never shoots past the pause.",
         "test_youtube_video.py — clean-URL + noplaylist behaviour, and playlist handling "
         "(skip unavailable entries, accurate error messages).",
         "test_caption_service.py — original-language selection, mislabelled-track skipping, and "
@@ -935,7 +949,8 @@ def build():
        "Honest list: (1) the PDF covers Latin, Indian scripts, Sinhala, Thai, Arabic, Hebrew and "
        "Chinese/Japanese/Korean; rarer scripts (Ethiopic, Khmer, Tibetan...) still drop out, "
        "Arabic/Hebrew paragraphs are left-aligned, and Japanese uses Chinese-style glyphs. (2) Gemini's "
-       "timestamps can be a second or two off, so a note may describe a neighbouring frame. "
+       "'best second' is its own estimate, so now and then a screenshot can still miss what the "
+       "note describes; videos saved before this change need one Re-transcribe to get it. "
        "(3) The no-caption path (audio + Deepgram) was not exercised end to end locally. "
        "(4) I verified the player swap to st.iframe headlessly (same sandboxed srcdoc iframe), but "
        "play/pause/seek in a real browser is for the user to confirm. (5) The fact-check is a "
@@ -1107,6 +1122,18 @@ def build():
        "text uses, so English-only notes are unchanged (about 9 KB). Verified by rendering a "
        "PDF in 17 languages — Arabic/Urdu letters joined and read right to left — plus tests "
        "that every bundled font covers its script and that the download happens only once.")
+    qa(pdf, "Exporting notes took about 3 minutes, and some screenshots didn't match the text. Why?",
+       "Two separate causes. SLOW: to take about 10 screenshots the app downloaded the whole video "
+       "(57 MB for a 20-minute Tamil film) and YouTube sent it at about 370 KB/s — 2.5 minutes "
+       "for the download alone. A plain ffmpeg seek into the normal video link timed out, but "
+       "YouTube also offers an HLS version split into chunks of a few seconds, and ffmpeg can "
+       "fetch just the chunk it needs. Now the screenshots come from that stream, 4 at a time "
+       "(about 25 s in total), with the full download kept as a fallback. MISMATCH: Gemini's "
+       "moments were 1-3 minute stretches, but the screenshot was taken at the first second, "
+       "while the description fitted one shot somewhere inside — in a film the camera cuts every "
+       "few seconds. Gemini now also returns the second that best shows its description, and "
+       "the screenshot is taken there (never past the pause). Re-checked on the same video: "
+       "the chips, phone call and train scenes now match their notes.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",
