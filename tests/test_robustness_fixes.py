@@ -65,7 +65,7 @@ def test_vision_retries_transient_503(monkeypatch):
     monkeypatch.setattr(vision_service, "_RETRY_DELAYS", (0, 0))
     calls = {"n": 0}
 
-    def fake(_url):
+    def fake(_url, *_):
         calls["n"] += 1
         if calls["n"] < 3:
             raise RuntimeError("503 UNAVAILABLE. high demand")
@@ -81,7 +81,7 @@ def test_vision_does_not_retry_quota_errors(monkeypatch):
     monkeypatch.setattr(vision_service, "_RETRY_DELAYS", (0, 0))
     calls = {"n": 0}
 
-    def fake(_url):
+    def fake(_url, *_):
         calls["n"] += 1
         raise RuntimeError("429 RESOURCE_EXHAUSTED quota")
 

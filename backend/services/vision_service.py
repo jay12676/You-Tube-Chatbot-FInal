@@ -20,11 +20,68 @@ VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-flash-latest")
 
 _RETRY_DELAYS = (2, 5, 10)   # seconds between retries on a transient 503
 
+# Without a limit Gemini's moments vary wildly run to run (8 or 32 for the same video),
+# and a 3-minute "moment" gets one screenshot that rarely matches its description.
+# So each moment is capped at a few dozen seconds: 30 s for videos up to 20 minutes,
+# growing with length (at most 60 s) so long videos don't produce hundreds of rows.
+_MIN_GAP_S, _MAX_GAP_S = 30, 60
+
+
+def _moment_gap(duration) -> int:
+    """Longest a single visual moment may last, in seconds, for a video this long."""
+    try:
+        d = float(duration or 0)
+    except (TypeError, ValueError):
+        d = 0.0
+    return int(min(_MAX_GAP_S, max(_MIN_GAP_S, round(d / 40))))
+
+
+def _clock(seconds: float, hours: bool) -> str:
+    s = int(seconds)
+    if hours:
+        return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def _prompt(duration=None) -> str:
+    """
+    The instructions for Gemini. When the length is known the video is cut into fixed
+    windows and Gemini must return one row per window — merely asking it to keep moments
+    short was ignored (it still returned 3-4 minute stretches).
+    """
+    try:
+        d = float(duration or 0)
+    except (TypeError, ValueError):
+        d = 0.0
+    if d <= 0:
+        return _PROMPT.replace("{coverage}", _OPEN_COVERAGE)
+    gap = _moment_gap(d)
+    hours = d >= 3600
+    windows = []
+    t = 0.0
+    while t < d:
+        windows.append(f"{_clock(t, hours)}-{_clock(min(t + gap, d), hours)}")
+        t += gap
+    coverage = (
+        f"The video is {_clock(d, hours)} long. Describe it in these {len(windows)} "
+        f"consecutive windows of {gap} seconds and return EXACTLY ONE element per window, "
+        f"in order — no window skipped, none merged: {', '.join(windows)}. For each window, "
+        '"timestamp" and "end" are the window\'s start and end, and the description is the '
+        "most important thing visible during it (a slide, diagram, text, code, demo or scene)."
+    )
+    return _PROMPT.replace("{coverage}", coverage)
+
+
+# Used when the video's length is unknown.
+_OPEN_COVERAGE = (
+    "Identify the meaningful visual moments: new slides, diagrams, charts, important "
+    "on-screen text, code, and notable demonstrations or scenes. Start a new moment "
+    "whenever the visible content meaningfully changes."
+)
+
 _PROMPT = (
     "You are analyzing a video to capture what is shown ON SCREEN (not spoken). "
-    "Identify the meaningful visual moments: new slides, diagrams, charts, "
-    "important on-screen text, code, and notable demonstrations or scenes. "
-    "Do NOT report every second — only when the visible content meaningfully changes.\n\n"
+    "{coverage}\n\n"
     "Return ONLY a JSON array (no prose, no markdown fences). Each element:\n"
     '{"timestamp": "MM:SS", "end": "MM:SS", "frame": "MM:SS", '
     '"label": "slide|diagram|chart|text|code|demo|scene", '
@@ -32,8 +89,8 @@ _PROMPT = (
     '"frame" is the single moment between "timestamp" and "end" where what you describe '
     "is most clearly visible — a screenshot is taken there, so it must match the "
     "description.\n"
-    "Use HH:MM:SS only if the video is over an hour. If nothing visual is "
-    "worth noting, return []."
+    "Use HH:MM:SS only if the video is over an hour. If the video cannot be seen at all, "
+    "return []."
 )
 
 
@@ -141,7 +198,7 @@ def _gemini_usage(response) -> dict:
     }
 
 
-def _call_gemini(youtube_url: str) -> tuple[str, dict]:
+def _call_gemini(youtube_url: str, prompt: str = "") -> tuple[str, dict]:
     """
     Synchronous Gemini call. Sends the YouTube URL + prompt, returns (raw text, usage).
     Isolated so tests can monkeypatch it (a fake may return just the text).
@@ -156,7 +213,7 @@ def _call_gemini(youtube_url: str) -> tuple[str, dict]:
         contents=types.Content(
             parts=[
                 types.Part(file_data=types.FileData(file_uri=youtube_url)),
-                types.Part(text=_PROMPT),
+                types.Part(text=prompt or _prompt()),
             ]
         ),
         # LOW media resolution = far fewer tokens per frame → faster and well
@@ -200,7 +257,7 @@ async def analyze_video_visuals_detailed(youtube_url: str, duration: int) -> dic
     delays = _RETRY_DELAYS
     for attempt in range(len(delays) + 1):
         try:
-            res = await asyncio.to_thread(_call_gemini, clean_url)
+            res = await asyncio.to_thread(_call_gemini, clean_url, _prompt(duration))
             raw, usage = res if isinstance(res, tuple) else (res, None)
             segments = _parse_visual_response(raw)
             used = f" ({usage['input_tokens']:,} tokens in / {usage['output_tokens']:,} out)" if usage else ""

@@ -204,8 +204,10 @@ _pause_store: dict[str, float] = {}
 
 # The study-notes PDF pairs ONE screenshot with ONE section. To keep that 1:1
 # (and the Groq request inside its token limit) long visual timelines are thinned
-# to at most this many moments before notes + frames are built.
-MAX_NOTE_MOMENTS = 40
+# to at most this many moments before notes + frames are built. Groq's free tier
+# allows 8,000 tokens a minute INCLUDING the 3,500 reserved for the answer; 40 moments
+# of a Tamil film asked for 9,916 and failed, 20 fit (about one section a minute).
+MAX_NOTE_MOMENTS = 20
 
 
 def _thin_moments(visuals: list[dict], limit: int = MAX_NOTE_MOMENTS) -> list[dict]:

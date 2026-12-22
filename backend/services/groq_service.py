@@ -707,17 +707,18 @@ def generate_study_notes(
             ],
         }
 
-    # Numbered list for the model. Keep narration compact — Groq free tier is
-    # 12k tokens/min total, so the whole request must stay under that.
-    moments = [
-        {
-            "index": i,
-            "timestamp": round(float(u["start"]), 1),
-            "shown_on_screen": u["shown_on_screen"],
-            "narration": u["narration"][:500],
-        }
-        for i, u in enumerate(units)
-    ]
+    # Numbered list for the model. Keep narration compact — Groq's free tier allows
+    # 8,000 tokens a minute including the reserved answer, so the request must fit.
+    def _moments(narration_cap: int) -> list[dict]:
+        return [
+            {
+                "index": i,
+                "timestamp": round(float(u["start"]), 1),
+                "shown_on_screen": u["shown_on_screen"],
+                "narration": u["narration"][:narration_cap],
+            }
+            for i, u in enumerate(units)
+        ]
 
     def _section_for(i: int, enrich: dict) -> dict:
         u = units[i]
@@ -736,7 +737,8 @@ def generate_study_notes(
         "on-screen visual/diagram shows and what it indicates or means — not a description "
         "like 'an image appears'. Write notes a student can revise from. Respond with JSON only."
     )
-    user_prompt = f"""The video's moments (each with its timestamp, what is shown on screen, and the narration spoken at that point):
+    def _user_prompt(moments: list[dict]) -> str:
+        return f"""The video's moments (each with its timestamp, what is shown on screen, and the narration spoken at that point):
 
 {json.dumps(moments, ensure_ascii=False)}
 
@@ -753,18 +755,28 @@ Rules:
 - key_takeaways: 4-6 crisp bullets capturing the most important points of the whole video.
 - Output JSON only — no prose, no markdown fences."""
 
-    try:
-        client = _get_client()
-        response = client.chat.completions.create(
+    def _ask(narration_cap: int):
+        return _get_client().chat.completions.create(
             model=MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": _user_prompt(_moments(narration_cap))},
             ],
             temperature=0.3,
             max_tokens=3500,
             response_format={"type": "json_object"},
         )
+
+    try:
+        try:
+            response = _ask(500)
+        except Exception as e:  # noqa: BLE001
+            # Too big for the per-minute token limit (some scripts, e.g. Tamil, use many
+            # tokens per character): retry once with shorter narration extracts.
+            if "413" not in str(e) and "too large" not in str(e).lower():
+                raise
+            print("[Notes] Request too large for Groq; retrying with shorter narration")
+            response = _ask(200)
         data = json.loads(response.choices[0].message.content)
 
         # Map the model's per-index enrichment back onto the real moments.
@@ -775,7 +787,9 @@ Rules:
             except (TypeError, ValueError):
                 continue
             enrich[idx] = {
-                "heading": str(n.get("heading", "")).strip(),
+                # the model sometimes numbers headings ("Scene 0 – …"); keep only the topic
+                "heading": re.sub(r"^(?:scene|moment|section|index)\s*\d+\s*[–—:.-]\s*", "",
+                                  str(n.get("heading", "")).strip(), flags=re.IGNORECASE),
                 "note": str(n.get("note", "")).strip(),
             }
 

@@ -86,7 +86,7 @@ def test_analyze_returns_empty_on_api_error(monkeypatch):
 def test_analyze_parses_successful_call(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
 
-    def fake_call(url):
+    def fake_call(url, *_):
         return '[{"timestamp":"00:03","end":"00:08","label":"slide","description":"Agenda"}]'
 
     monkeypatch.setattr(vs, "_call_gemini", fake_call)
@@ -106,7 +106,7 @@ def test_gemini_token_usage_is_reported(monkeypatch):
     assert (usage["provider"], usage["input_tokens"], usage["output_tokens"]) == ("gemini", 9000, 500)
     assert vs._gemini_usage(SimpleNamespace())["input_tokens"] == 0          # no usage reported
 
-    monkeypatch.setattr(vs, "_call_gemini", lambda url: ('[{"timestamp": "00:05", "label": "slide", '
+    monkeypatch.setattr(vs, "_call_gemini", lambda url, *_: ('[{"timestamp": "00:05", "label": "slide", '
                                                           '"description": "d"}]', usage))
     out = asyncio.run(vs.analyze_video_visuals_detailed("https://youtu.be/abc", 0))
     assert len(out["segments"]) == 1 and out["usage"]["input_tokens"] == 9000
@@ -128,3 +128,33 @@ def test_parse_keeps_the_best_frame_only_inside_the_moment():
     assert out[0]["frame"] == 90.0
     assert "frame" not in out[1]        # outside its own moment → ignored
     assert "frame" not in out[2]        # not given (e.g. older saved analyses)
+
+
+def test_moments_are_capped_at_30_to_60_seconds_by_video_length():
+    assert vs._moment_gap(300) == 30          # 5 min
+    assert vs._moment_gap(1192) == 30         # 20 min
+    assert vs._moment_gap(1800) == 45         # 30 min
+    assert vs._moment_gap(7200) == 60         # 2 h → capped
+    assert vs._moment_gap(None) == 30
+    p = vs._prompt(1192)
+    assert "{coverage}" not in p
+    assert "these 40 consecutive windows of 30 seconds" in p
+    assert "00:00-00:30, 00:30-01:00" in p and "19:30-19:52" in p   # last window ends at the end
+    assert '"frame"' in p and '"timestamp"' in p   # JSON shape still described
+    # over an hour → HH:MM:SS windows; unknown length → no window list
+    assert "01:59:00-02:00:00" in vs._prompt(7200)
+    assert "windows" not in vs._prompt(None) and "{coverage}" not in vs._prompt(None)
+
+
+def test_gemini_is_told_the_gap_for_this_video(monkeypatch):
+    import asyncio
+    seen = {}
+
+    def fake_call(url, prompt=""):
+        seen["prompt"] = prompt
+        return "[]"
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setattr(vs, "_call_gemini", fake_call)
+    asyncio.run(vs.analyze_video_visuals_detailed("https://youtu.be/abc", 3600))
+    assert "these 60 consecutive windows of 60 seconds" in seen["prompt"]

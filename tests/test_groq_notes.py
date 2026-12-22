@@ -76,3 +76,59 @@ def test_generate_study_notes_malformed_falls_back(monkeypatch):
     assert isinstance(out["key_takeaways"], list)
     assert out["sections"][0]["timestamp"] == 3.0
     assert "Title slide" in out["sections"][0]["note"]
+
+
+def test_study_notes_retry_with_shorter_narration_when_too_large(monkeypatch):
+    payload = json.dumps({"title": "T", "key_takeaways": ["k"],
+                          "notes": [{"index": 0, "heading": "H", "note": "N"}]})
+    sent = []
+
+    class _Completions:
+        def create(self, **kwargs):
+            sent.append(kwargs["messages"][1]["content"])
+            if len(sent) == 1:
+                raise RuntimeError("Error code: 413 - Request too large ... tokens per minute")
+            return _FakeResp(payload)
+
+    class _Client:
+        chat = type("Chat", (), {"completions": _Completions()})()
+
+    monkeypatch.setattr(gs, "_get_client", lambda: _Client())
+    segs = [{"text": "x" * 900, "start": 1.0, "end": 2.0}]
+    vis = [{"start": 0.0, "end": 30.0, "label": "scene", "description": "d"}]
+    out = gs.generate_study_notes(segs, vis, pause_time=None)
+
+    assert len(sent) == 2 and "x" * 500 in sent[0]
+    assert "x" * 200 in sent[1] and "x" * 201 not in sent[1]
+    assert out["title"] == "T" and out["sections"][0]["heading"] == "H"
+
+
+def test_study_notes_other_errors_are_not_retried(monkeypatch):
+    calls = []
+
+    class _Completions:
+        def create(self, **kwargs):
+            calls.append(1)
+            raise RuntimeError("connection reset")
+
+    class _Client:
+        chat = type("Chat", (), {"completions": _Completions()})()
+
+    monkeypatch.setattr(gs, "_get_client", lambda: _Client())
+    out = gs.generate_study_notes([{"text": "a", "start": 1.0, "end": 2.0}],
+                                  [{"start": 0.0, "end": 5.0, "label": "scene", "description": "d"}])
+    assert calls == [1] and out["title"] == "Study Notes"     # fallback, one try only
+
+
+def test_numbered_scene_prefix_is_removed_from_headings(monkeypatch):
+    payload = json.dumps({"title": "T", "key_takeaways": [], "notes": [
+        {"index": 0, "heading": "Scene\u202f0 – Request and Promise", "note": "N"},
+        {"index": 1, "heading": "Moment 12: Gift-Giving", "note": "N"},
+        {"index": 2, "heading": "Scenes of Travel", "note": "N"},
+    ]})
+    monkeypatch.setattr(gs, "_get_client", lambda: _fake_client(payload))
+    vis = [{"start": float(i * 30), "end": float(i * 30 + 30), "label": "scene", "description": "d"}
+           for i in range(3)]
+    out = gs.generate_study_notes([{"text": "a", "start": 1.0, "end": 2.0}], vis)
+    assert [s["heading"] for s in out["sections"]] == [
+        "Request and Promise", "Gift-Giving", "Scenes of Travel"]
