@@ -147,6 +147,7 @@ project/
 │       ├── vision_service.py    # Gemini visual analysis → timestamped on-screen moments
 │       ├── groq_service.py      # summary + fact-check, chat with sources, study notes
 │       ├── notes_service.py     # ffmpeg frame extraction + PDF study-pack builder
+│       ├── friendly_errors.py   # rate limits / quota errors → one plain sentence for the UI
 │       └── storage.py           # SQLite: saved transcripts + audit trail
 ├── frontend/
 │   ├── app.py                   # Streamlit UI (player, visual timeline, export, chat)
@@ -234,3 +235,5 @@ project/
 | `DEEPGRAM_PRICE_PER_MIN` | optional | Deepgram price per audio minute for the cost estimate (default `0.0043`) — Deepgram bills by audio time, not tokens |
 
 > **Free-tier note:** Gemini's free tier allows ~20 vision requests/day **per model**. If you hit the limit, switch `GEMINI_VISION_MODEL` (e.g. `gemini-flash-lite-latest`) for a fresh quota, or the app falls back to audio-only. Groq's free tier caps tokens/minute; study-notes requests are sized to stay within it.
+
+> **When a limit is hit, the app says so.** Rate limits and quota errors from Groq (per-minute or daily), Gemini (daily), Deepgram (busy or out of credit) and YouTube ("too many requests") are shown as a yellow ⏳ warning with one plain sentence — what happened and when it will work again — instead of a raw error. This covers loading a video, playlists, the AI summary and its fact-check, chat and the study-notes PDF (which says why it has plain notes or no screenshots). When YouTube blocks captions and speech-to-text returns almost nothing, a good saved transcript is kept instead of being overwritten, and the near-empty result is not saved.

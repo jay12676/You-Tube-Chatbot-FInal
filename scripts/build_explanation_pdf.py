@@ -317,6 +317,7 @@ def build():
          "    groq_service.py       summary + fact-check, chat + sources, notes\n"
          "    notes_service.py      ffmpeg frames + PDF study-pack builder\n"
          "    storage.py            SQLite: saved transcripts + audit trail\n"
+         "    friendly_errors.py    rate limits/quota errors -> one plain sentence\n"
          "frontend/\n"
          "  app.py                  Streamlit UI (player, timeline, chat, export)\n"
          "  view_helpers.py         small pure helpers (HTML, text), unit-tested\n"
@@ -649,6 +650,32 @@ def build():
     body(pdf, "Every optional capability fails SOFT: no Gemini → []; no captions → Deepgram; "
               "screenshot fails → text-only PDF; LLM JSON fails → raw content. The app always "
               "produces something useful.")
+    h2(pdf, "Saying WHY something failed")
+    body(pdf, "Failing soft is not enough if the user can't tell a temporary limit from a broken "
+              "app. friendly_errors.py recognises each service's errors by the library they come "
+              "from (groq, google, yt_dlp, youtube_transcript_api, or a Deepgram URL) and turns "
+              "limits into one sentence that says what happened and when it will work again — "
+              "Groq per-minute vs daily limit, request too large, Gemini daily limit, Deepgram out "
+              "of credit or busy, YouTube 'too many requests' / 'not a bot'. Wrong API keys get a "
+              "sentence naming the .env variable. Endpoints return these as HTTP 429 and the UI "
+              "shows them as a yellow warning (with an hourglass icon); unknown errors keep "
+              "their technical red error message.")
+    bullets(pdf, [
+        "Loading a video: /api/transcribe returns 'notices' — YouTube blocking captions (so "
+        "speech-to-text was used), speech-to-text finding almost no words (under 10 a minute "
+        "over 2+ minutes, naming the language it guessed), a saved copy that was kept, or no "
+        "visual timeline because of Gemini's daily limit. They show under the video title.",
+        "Study-notes PDF: the response carries an X-Notices header (URL-encoded JSON) when the "
+        "notes fell back to plain transcript text or the PDF has no screenshots, with the reason.",
+        "Summary, chat and playlist: the plain sentence replaces 'Summarization failed: "
+        "RateLimitError…'. In chat it appears as the bot's reply.",
+    ])
+    h2(pdf, "Never replacing a good saved copy")
+    body(pdf, "A Re-transcribe that comes back much worse (under half the text of the saved copy) "
+              "keeps the saved transcript and says so; an empty new visual timeline keeps the "
+              "saved one. A near-empty transcript made while YouTube was blocking us is not saved "
+              "at all, so the next load tries the captions again instead of reusing junk for 30 "
+              "days.")
     h2(pdf, "Respecting free-tier limits")
     bullets(pdf, [
         "Gemini: ~20 vision requests/day per model. Swap GEMINI_VISION_MODEL for a fresh quota. "
@@ -716,8 +743,12 @@ def build():
         "export uses the stream, downloads only as a fallback, and never shoots past the pause.",
         "test_youtube_video.py — clean-URL + noplaylist behaviour, and playlist handling "
         "(skip unavailable entries, accurate error messages).",
-        "test_caption_service.py — original-language selection, mislabelled-track skipping, and "
-        "stripping of [Music]/[♪♪♪] tags.",
+        "test_caption_service.py — original-language selection, mislabelled-track skipping, "
+        "stripping of [Music]/[♪♪♪] tags, and YouTube blocking reported as its own error.",
+        "test_transcribe_notices.py — the messages after a blocked/near-empty transcript or a "
+        "Gemini daily limit, a good saved copy kept, junk not saved, Gemini given the length.",
+        "test_friendly_errors.py — Groq/Gemini/Deepgram/YouTube limits → one sentence and 429, "
+        "unknown errors unchanged, and the export's X-Notices header.",
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
         "Gemini 503 retry (and no retry on quota), JS-runtime detection, Deepgram temp cleanup.",
         "test_view_helpers.py — spoiler limits for the timeline and transcript, paragraph merging, "
@@ -1155,6 +1186,19 @@ def build():
        "(about one a minute), retry once with shorter extracts if still too large, and lose the "
        "'Scene 0 -' prefix the model sometimes added. Whole video re-checked: 20 sections, 20 "
        "screenshots, real notes, about 45 s.")
+    qa(pdf, "A Re-transcribe left the Tamil video with an 11-word transcript. What happened?",
+       "Three failures in a row, all silent. (1) YouTube blocked our caption requests ('too many "
+       "requests from your IP' — a day of testing had hit it often); the app treated that like "
+       "'no captions'. (2) It fell back to Deepgram, which did not recognise Tamil, guessed "
+       "Indonesian and returned 11 junk words for 20 minutes. (3) That result was saved OVER the "
+       "good 538-line Tamil captions. Fixes: YouTube blocking is now its own error and is told "
+       "to the user; a near-empty speech-to-text result is flagged with the language it guessed; "
+       "a much worse result never replaces a saved copy; and junk made while blocked is not "
+       "saved. Reading the code also showed my earlier window fix never reached Gemini in the "
+       "real app: it was started before the video length was known and got 0. It now starts "
+       "after the metadata (about 5 s later), and a real reload returned all 40 windows. Then "
+       "the same idea went app-wide: every rate limit (Groq, Gemini, Deepgram, YouTube) is now "
+       "one plain sentence with when it will work again, instead of a raw error.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",
