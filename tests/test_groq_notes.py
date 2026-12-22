@@ -132,3 +132,21 @@ def test_numbered_scene_prefix_is_removed_from_headings(monkeypatch):
     out = gs.generate_study_notes([{"text": "a", "start": 1.0, "end": 2.0}], vis)
     assert [s["heading"] for s in out["sections"]] == [
         "Request and Promise", "Gift-Giving", "Scenes of Travel"]
+
+
+def test_notes_fallback_says_why(monkeypatch):
+    class RateLimitError(Exception):
+        __module__ = "groq._exceptions"
+        status_code = 429
+
+    class _Completions:
+        def create(self, **kwargs):
+            raise RateLimitError("Rate limit reached ... requests per day (RPD)")
+
+    class _Client:
+        chat = type("Chat", (), {"completions": _Completions()})()
+
+    monkeypatch.setattr(gs, "_get_client", lambda: _Client())
+    out = gs.generate_study_notes([{"text": "a", "start": 1.0, "end": 2.0}],
+                                  [{"start": 0.0, "end": 5.0, "label": "scene", "description": "d"}])
+    assert out["title"] == "Study Notes" and "daily limit is used up" in out["problem"]

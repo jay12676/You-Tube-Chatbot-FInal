@@ -11,11 +11,13 @@ from pydantic import BaseModel
 from dotenv import load_dotenv
 import asyncio
 import io
+import json
 import os
 import shutil
 import sys
 import tempfile
 import time
+import urllib.parse
 from contextlib import asynccontextmanager
 
 # Fix Windows console encoding for Unicode (Hindi, emoji, etc.)
@@ -30,6 +32,7 @@ from backend.services.youtube_service import (
 )
 from backend.services.deepgram_service import transcribe_audio
 from backend.services.caption_service import get_youtube_captions, CaptionsBlocked
+from backend.services.friendly_errors import friendly_error, is_limit
 from backend.services.groq_service import (
     summarize_with_check, fact_check_for, chat_with_sources, generate_study_notes,
 )
@@ -224,6 +227,18 @@ def _thin_moments(visuals: list[dict], limit: int = MAX_NOTE_MOMENTS) -> list[di
         step = len(kept) / limit
         kept = [kept[int(i * step)] for i in range(limit)]
     return kept
+
+
+def _http_error(e: Exception, prefix: str, status: int = 500) -> HTTPException:
+    """
+    An HTTP error for the UI. Usage limits (Groq/Gemini/Deepgram/YouTube) come back as
+    429 with one plain sentence saying what happened and when it will work again;
+    anything else keeps the technical message.
+    """
+    friendly = friendly_error(e)
+    if friendly:
+        return HTTPException(status_code=429 if is_limit(e) else status, detail=friendly)
+    return HTTPException(status_code=status, detail=f"{prefix}: {e}")
 
 
 # ---------- Routes ----------
@@ -502,7 +517,7 @@ async def transcribe_video(request: TranscribeRequest):
         raise HTTPException(status_code=500, detail=f"Audio processing error: {str(e)}")
     except Exception as e:
         print(f"[API] Error: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
+        raise _http_error(e, "Transcription failed")
 
 
 @app.post("/api/summarize", response_model=SummarizeResponse)
@@ -542,7 +557,7 @@ def summarize_video(request: SummarizeRequest):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         print(f"[API] Summarize error: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=f"Summarization failed: {str(e)}")
+        raise _http_error(e, "Summarization failed")
 
 
 @app.post("/api/fact_check", response_model=FactCheckResponse)
@@ -599,7 +614,7 @@ def chat_about_video(request: ChatRequest):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         print(f"[API] Chat error: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+        raise _http_error(e, "Chat failed")
 
 
 @app.post("/api/playlist", response_model=PlaylistResponse)
@@ -617,7 +632,7 @@ def get_playlist(request: VideoRequest):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         print(f"[API] Playlist error: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to load playlist: {str(e)}")
+        raise _http_error(e, "Failed to load playlist")
 
 
 @app.post("/api/export_notes")
@@ -633,7 +648,7 @@ async def export_notes(request: ExportNotesRequest):
     try:
         video_info = await asyncio.to_thread(extract_video_info, request.url)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not load video: {str(e)}")
+        raise _http_error(e, "Could not load video", status=400)
 
     # Determine scope
     pause = request.pause_time if (request.scope == "pause" and request.pause_time and request.pause_time > 0) else None
@@ -650,7 +665,7 @@ async def export_notes(request: ExportNotesRequest):
     timestamps = [float(v["start"]) for v in scoped_visuals]
 
     tmp_dir = tempfile.mkdtemp(prefix="notes_frames_")
-    state: dict = {"video_path": None}
+    state: dict = {"video_path": None, "frames_problem": None}
 
     # Photograph each moment at the second that best shows its description, when the
     # visual analysis gave one; never past the pause point (that would be a spoiler).
@@ -682,6 +697,7 @@ async def export_notes(request: ExportNotesRequest):
             )
         except Exception as e:  # noqa: BLE001 - screenshots are best-effort
             print(f"[API] Study-notes screenshots unavailable ({type(e).__name__}: {e}) — text-only")
+            state["frames_problem"] = friendly_error(e) or f"the video could not be fetched ({type(e).__name__})"
             return {}
 
     async def _build_notes() -> dict:
@@ -697,7 +713,7 @@ async def export_notes(request: ExportNotesRequest):
         )
     except Exception as e:
         print(f"[API] Export notes error: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to build study notes: {str(e)}")
+        raise _http_error(e, "Failed to build study notes")
     finally:
         try:
             if state["video_path"] and os.path.exists(state["video_path"]):
@@ -706,12 +722,20 @@ async def export_notes(request: ExportNotesRequest):
             pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    # Tell the user when the PDF is weaker than usual, and why (rate limits above all).
+    notices = []
+    if notes.get("problem"):
+        notices.append(f"⚠️ These are plain notes from the transcript, not AI-written: {notes['problem']}")
+    if timestamps and not frames:
+        why = state["frames_problem"] or "the screenshots could not be taken"
+        notices.append(f"⚠️ The PDF has no screenshots: {why}")
+
     filename = f"study-notes-{video_info['id']}.pdf"
-    return StreamingResponse(
-        io.BytesIO(pdf_bytes),
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    if notices:
+        # HTTP headers must be plain ASCII, so the list travels URL-encoded JSON.
+        headers["X-Notices"] = urllib.parse.quote(json.dumps(notices, ensure_ascii=False))
+    return StreamingResponse(io.BytesIO(pdf_bytes), media_type="application/pdf", headers=headers)
 
 
 @app.post("/api/set_pause")

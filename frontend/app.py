@@ -9,6 +9,7 @@ import streamlit as st
 import requests
 import json
 import re
+import urllib.parse
 import uuid
 from html import escape as html_escape
 from dotenv import load_dotenv
@@ -1258,7 +1259,11 @@ if load_clicked and url_input:
                     else:
                         st.error("❌ Playlist is empty or no videos could be loaded.")
                 else:
-                    st.error(f"❌ Playlist error: {pl_resp.json().get('detail', 'Unknown')}")
+                    _pl_detail = pl_resp.json().get('detail', 'Unknown')
+                    if pl_resp.status_code == 429:
+                        st.warning(f"⏳ {_pl_detail}")
+                    else:
+                        st.error(f"❌ Playlist error: {_pl_detail}")
             except requests.exceptions.ConnectionError:
                 st.error(f"❌ Cannot connect to backend at {BACKEND_URL}. Make sure FastAPI is running.")
             except Exception as e:
@@ -1295,6 +1300,7 @@ if _url_to_transcribe:
         st.session_state.transcript_data = None
         st.session_state.visual_segments = []
         st.session_state.notes_pdf = None
+        st.session_state.notes_notices = []
         st.session_state.pause_time = None
         st.session_state.summary = None
         st.session_state.check_pending = False
@@ -1345,8 +1351,10 @@ if _url_to_transcribe:
                 error_detail = response.json().get("detail", "Unknown error")
                 progress_container.empty()
                 # Persist the error (shown further down with a "skip" button for
-                # playlists) so a failing video never strands the user.
-                st.session_state.load_error = f"Backend error: {error_detail}"
+                # playlists) so a failing video never strands the user. A usage limit
+                # (429) is shown as a plain-words warning, not a "backend error".
+                st.session_state.load_error = (f"⏳ {error_detail}" if response.status_code == 429
+                                               else f"Backend error: {error_detail}")
                 st.session_state.is_loading = False
 
         except requests.exceptions.ConnectionError:
@@ -1410,7 +1418,10 @@ if st.session_state.is_playlist and st.session_state.playlist_videos:
 
 # ---------- Load error (+ skip to next video in a playlist) ----------
 if st.session_state.load_error:
-    st.error(f"❌ {st.session_state.load_error}")
+    if st.session_state.load_error.startswith("⏳"):
+        st.warning(st.session_state.load_error)
+    else:
+        st.error(f"❌ {st.session_state.load_error}")
     _fail_idx = st.session_state.playlist_index + 1
     if st.session_state.is_playlist and _fail_idx < len(st.session_state.playlist_videos):
         _, _skip_col, _ = st.columns([1, 2, 1])
@@ -1601,18 +1612,31 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                     },
                     timeout=240,
                 )
+                st.session_state.notes_notices = []
                 if _resp.status_code == 200:
                     st.session_state.notes_pdf = _resp.content
+                    # Why the PDF is weaker than usual (e.g. a rate limit), if it is.
+                    try:
+                        st.session_state.notes_notices = json.loads(
+                            urllib.parse.unquote(_resp.headers.get("X-Notices", "") or "[]"))
+                    except ValueError:
+                        st.session_state.notes_notices = []
                 else:
                     st.session_state.notes_pdf = None
                     try:
                         _detail = _resp.json().get("detail", "Unknown error")
                     except Exception:
                         _detail = "Unknown error"
-                    st.error(f"❌ Export failed: {_detail}")
+                    if _resp.status_code == 429:
+                        st.warning(f"⏳ {_detail}")
+                    else:
+                        st.error(f"❌ Export failed: {_detail}")
             except Exception as e:
                 st.session_state.notes_pdf = None
                 st.error(f"❌ Could not connect to backend: {e}")
+
+    for _note in st.session_state.get("notes_notices") or []:
+        st.warning(_note)
 
     if st.session_state.get("notes_pdf"):
         # Name the file after the video title (not the raw video ID), so the
@@ -1715,7 +1739,10 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 st.rerun()
             else:
                 error_detail = resp.json().get("detail", "Unknown error")
-                st.error(f"❌ Summary error: {error_detail}")
+                if resp.status_code == 429:
+                    st.warning(f"⏳ {error_detail}")
+                else:
+                    st.error(f"❌ Summary error: {error_detail}")
                 st.session_state.summary_loading = False
 
         except requests.exceptions.ConnectionError:
@@ -1848,7 +1875,9 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                     if resp.status_code == 200:
                         answer, sources = resp.json()["answer"], resp.json().get("sources", [])
                     else:
-                        answer, sources = f"Error: {resp.json().get('detail','')}", []
+                        _detail = resp.json().get('detail', '')
+                        answer = f"⏳ {_detail}" if resp.status_code == 429 else f"Error: {_detail}"
+                        sources = []
                 except Exception as e:
                     answer, sources = f"Could not connect to backend: {str(e)}", []
 

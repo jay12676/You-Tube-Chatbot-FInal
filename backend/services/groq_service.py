@@ -315,7 +315,8 @@ def _skip_reason(e: Exception) -> str:
         if _is_daily_limit(e):
             return "Groq's free daily limit is used up; it resets within a day"
         return "Groq's free per-minute limit was still busy after waiting; try again in a minute"
-    return type(e).__name__
+    from backend.services.friendly_errors import friendly_error
+    return friendly_error(e) or type(e).__name__
 
 
 def fact_check_summary(summary: str, context: str) -> dict:
@@ -803,4 +804,6 @@ Rules:
 
     except Exception as e:  # noqa: BLE001 - notes generation must not hard-fail
         print(f"[Notes] Groq notes generation failed ({type(e).__name__}: {e}); using fallback")
-        return _fallback()
+        from backend.services.friendly_errors import friendly_error
+        why = friendly_error(e) or f"the AI could not write the notes ({type(e).__name__})"
+        return {**_fallback(), "problem": why}
