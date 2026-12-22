@@ -480,8 +480,8 @@ def build():
               "(transcribe, cache_hit, summary, chat), session id, video, question, answer, sources, "
               "model, latency, token counts and an estimated cost. A third table, 'usage', keeps one "
               "row per outside service an event used: provider (groq, gemini, deepgram), model, "
-              "tokens in/out, audio seconds and that service's estimated cost. The event's own "
-              "token and cost columns are the totals.")
+              "tokens in/out, audio seconds, the number of REQUESTS actually sent, and that "
+              "service's estimated cost. The event's own token and cost columns are the totals.")
     bullets(pdf, [
         "A new connection per call (safe with FastAPI's threads); the schema is created on first use.",
         "Prices: Groq and Gemini per million tokens, Deepgram per audio MINUTE (it doesn't use "
@@ -489,7 +489,13 @@ def build():
         "prices are paid-plan estimates you can change in .env; free tiers cost nothing.",
         "Upgrading an old database: when the usage table is first created, older events that "
         "have tokens are copied into it as Groq (they could only have been Groq), and a re-run "
-        "never copies them twice.",
+        "never copies them twice. Rows from before requests were counted get 2 for a summary "
+        "that has a fact-check result (even a 'skipped' one — a check is only skipped after its "
+        "request was sent, e.g. rate-limited) and 1 otherwise; a retried check (3) can't be "
+        "known afterwards, so old numbers are a minimum.",
+        "Requests vs uses: one summary is one USE of Groq but 2 REQUESTS (summary + check), or 3 "
+        "if the check is retried; a check that fails is still counted, because it was sent. The "
+        "page shows e.g. '7 requests (1 question + 3 summaries)'.",
         "get_video ignores copies older than CACHE_TTL_DAYS (30).",
         "If a saved copy has NO visuals (e.g. Gemini quota was out), Gemini is retried — but at most "
         "once an hour, so a quota-less key isn't hammered on every load.",
@@ -548,7 +554,8 @@ def build():
         "listing what was removed (and anything flagged but kept).",
         "When a video comes from its saved copy, a note says '⚡ Loaded from your saved copy (saved "
         "X ago)' next to a 'Re-transcribe' button that forces a fresh run.",
-        "A link under the header opens pages/Audit_Trail.py: totals, average answer time "
+        "A link under the header opens pages/Audit_Trail.py: count boxes that add up to the "
+        "total (Questions + Summaries + Transcribed + Saved copy used), average answer time "
         "(chat and summaries only), estimated cost, a 'What each AI service used' row (Groq "
         "tokens, Gemini tokens, Deepgram minutes), charts per day, search/type/video filters, a "
         "table with an 'AI used' and an 'Audio (min)' column and CSV download, one-event detail "
@@ -670,10 +677,12 @@ def build():
         "HTML escaping, timestamped .txt output, the sources box, fact-check notes, 'saved X ago', "
         "and the localhost→127.0.0.1 rewrite.",
         "test_storage.py — save/load, expiry, upsert, search escaping, stats, purge, per-service "
-        "usage totals, Flash-Lite pricing, and the one-time Groq backfill of an old database.",
+        "usage totals, Flash-Lite pricing, request counts, and upgrading an old database "
+        "(Groq backfill, request counts for old summaries, safe to run twice).",
         "test_groq_sources_factcheck.py — the SOURCES marker in every format seen from the real "
         "model (own line, inline, bold), and the fact-check: removal, partial removal, flagged, "
-        "retry on bad JSON, never raising.",
+        "retry on bad JSON, never raising, and the Groq request count (chat 1, summary 2, "
+        "retried check 3, failed check still counted).",
         "test_cache_audit_api.py — cache hit, refresh, expiry, the 1-hour visual retry, a broken "
         "database not breaking transcribe, the audit/cache endpoints, Gemini tokens logged on "
         "transcribe, captions and saved copies logged as free, and Deepgram minutes when there "
@@ -683,7 +692,7 @@ def build():
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "107 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
+    body(pdf, "111 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome (19 of 19 checks passed).")
 
@@ -1034,7 +1043,10 @@ def build():
        "Gemini used 105,903 tokens in and 1,550 out — more than all of that day's Groq use (about "
        "55k in), because the video itself is the input. That first run also exposed a pricing "
        "bug: the .env uses a Flash-Lite model, about 3× cheaper than Flash, so the estimate was "
-       "3× too high; prices now follow the model name.")
+       "3× too high; prices now follow the model name. A last correction: the Groq box said "
+       "'17 calls', but each fact-checked summary is 2 requests to Groq, so it under-counted. "
+       "Requests are now counted where they are made (a failed, rate-limited check included), "
+       "and the top row got a 'Transcribed' box so the four count boxes add up to the total.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",

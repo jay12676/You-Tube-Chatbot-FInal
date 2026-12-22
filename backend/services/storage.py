@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS usage (
     input_tokens  INTEGER,
     output_tokens INTEGER,
     audio_seconds REAL,
-    cost_usd      REAL
+    cost_usd      REAL,
+    requests      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_usage_event ON usage(event_id);
 -- Events logged before the usage table existed: their tokens were all Groq's.
@@ -108,11 +109,33 @@ def _connect():
     try:
         if path not in _ready_paths:
             conn.executescript(_SCHEMA)
+            _upgrade(conn)
             _ready_paths.add(path)
         yield conn
         conn.commit()
     finally:
         conn.close()
+
+
+def _upgrade(conn) -> None:
+    """Bring a database made by an older version up to date (safe to run every start)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(usage)")}
+    if "requests" not in cols:
+        conn.execute("ALTER TABLE usage ADD COLUMN requests INTEGER")
+    # Rows logged before requests were counted: a summary with a fact-check result was 2 Groq
+    # requests (at least — a retried check was 3, which can't be known now). That includes a
+    # "skipped" check: it is only skipped after a check request was sent (e.g. rate-limited).
+    # Everything else was 1.
+    old_fact_checked = """EXISTS (
+        SELECT 1 FROM events e WHERE e.id = usage.event_id AND e.kind = 'summary'
+          AND e.extra LIKE '%"fact_check": {%')"""
+    conn.execute(f"""UPDATE usage SET requests = CASE
+                         WHEN provider = 'groq' AND {old_fact_checked} THEN 2 ELSE 1 END
+                     WHERE requests IS NULL""")
+    # An earlier version of this upgrade counted skipped checks as 1; new code never logs that.
+    conn.execute(f"""UPDATE usage SET requests = 2
+                     WHERE provider = 'groq' AND requests = 1 AND {old_fact_checked}""")
+    conn.commit()
 
 
 def _loads(raw, default):
@@ -230,6 +253,7 @@ def _clean_usage(items: list | None) -> list[dict]:
             continue
         out.append({"provider": u["provider"], "model": u.get("model"), "input_tokens": i or None,
                     "output_tokens": o or None, "audio_seconds": secs or None,
+                    "requests": max(1, int(u.get("requests") or 1)),
                     "cost_usd": usage_cost(u["provider"], i, o, secs, u.get("model"))})
     return out
 
@@ -239,7 +263,7 @@ def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
               answer: str | None = None, sources: list | None = None, model: str | None = None,
               latency_ms: int | None = None, prompt_tokens: int | None = None,
               completion_tokens: int | None = None, extra: dict | None = None,
-              usage: list[dict] | None = None) -> int:
+              usage: list[dict] | None = None, requests: int | None = None) -> int:
     """
     Record one thing the AI/app did. Returns the new row id.
 
@@ -250,7 +274,7 @@ def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
     The event's own token and cost columns hold the totals across services.
     """
     if usage is None and (prompt_tokens or completion_tokens):
-        usage = [{"provider": "groq", "model": model,
+        usage = [{"provider": "groq", "model": model, "requests": requests,
                   "input_tokens": prompt_tokens, "output_tokens": completion_tokens}]
     items = _clean_usage(usage)
     if items:
@@ -271,10 +295,10 @@ def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
         )
         event_id = int(cur.lastrowid)
         conn.executemany(
-            "INSERT INTO usage (event_id, provider, model, input_tokens, output_tokens, audio_seconds, cost_usd) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO usage (event_id, provider, model, input_tokens, output_tokens, audio_seconds, "
+            "cost_usd, requests) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [(event_id, u["provider"], u["model"], u["input_tokens"], u["output_tokens"],
-              u["audio_seconds"], u["cost_usd"]) for u in items],
+              u["audio_seconds"], u["cost_usd"], u["requests"]) for u in items],
         )
         return event_id
 
@@ -296,7 +320,7 @@ def _attach_usage(conn, events: list[dict]) -> list[dict]:
     for start in range(0, len(ids), 500):            # stay under SQLite's variable limit
         chunk = ids[start:start + 500]
         rows = conn.execute(
-            f"SELECT event_id, provider, model, input_tokens, output_tokens, audio_seconds, cost_usd "
+            f"SELECT event_id, provider, model, input_tokens, output_tokens, audio_seconds, cost_usd, requests "
             f"FROM usage WHERE event_id IN ({','.join('?' * len(chunk))}) ORDER BY id", chunk).fetchall()
         for r in rows:
             u = dict(r)
@@ -341,16 +365,19 @@ def event_stats(days: int = 30) -> dict:
         # "Answer time" means chat answers and summaries — not video loads.
         lat = conn.execute(
             "SELECT AVG(latency_ms) FROM events WHERE kind IN ('chat', 'summary')").fetchone()[0]
-        by_provider = {p: {"calls": 0, "input_tokens": 0, "output_tokens": 0, "audio_seconds": 0.0,
-                           "cost_usd": 0.0} for p in PROVIDERS}
+        # calls = events that used the service; requests = calls actually sent to it.
+        by_provider = {p: {"calls": 0, "requests": 0, "input_tokens": 0, "output_tokens": 0,
+                           "audio_seconds": 0.0, "cost_usd": 0.0} for p in PROVIDERS}
         for r in conn.execute(
-                "SELECT provider, COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS i, "
+                "SELECT provider, COUNT(*) AS calls, COALESCE(SUM(COALESCE(requests, 1)),0) AS reqs, "
+                "COALESCE(SUM(input_tokens),0) AS i, "
                 "COALESCE(SUM(output_tokens),0) AS o, COALESCE(SUM(audio_seconds),0) AS secs, "
                 "COALESCE(SUM(cost_usd),0) AS cost FROM usage "
                 "WHERE event_id IN (SELECT id FROM events) GROUP BY provider").fetchall():
             if r["provider"] in by_provider:
                 by_provider[r["provider"]] = {
-                    "calls": r["calls"], "input_tokens": int(r["i"]), "output_tokens": int(r["o"]),
+                    "calls": r["calls"], "requests": int(r["reqs"]),
+                    "input_tokens": int(r["i"]), "output_tokens": int(r["o"]),
                     "audio_seconds": round(float(r["secs"]), 1), "cost_usd": round(float(r["cost"]), 4)}
         per_day = [dict(r) for r in conn.execute(
             "SELECT date(ts, 'unixepoch', 'localtime') AS day, kind, COUNT(*) AS count, "

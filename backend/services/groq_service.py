@@ -85,11 +85,17 @@ def _complete(messages: list[dict], **kwargs) -> dict:
         "completion_tokens": ct,
         "latency_ms": int((time.perf_counter() - t0) * 1000),
         "model": MODEL,
+        "requests": 1,
     }
 
 
+# What every Groq-calling function reports for the audit trail. "requests" counts the
+# calls actually sent to Groq (a fact-checked summary makes 2, or 3 if the check is retried).
+USAGE_KEYS = ("prompt_tokens", "completion_tokens", "latency_ms", "model", "requests")
+
+
 def _no_usage() -> dict:
-    return {"prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0, "model": MODEL}
+    return {"prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0, "model": MODEL, "requests": 0}
 
 
 def _add_usage(a: dict, b: dict) -> dict:
@@ -98,6 +104,7 @@ def _add_usage(a: dict, b: dict) -> dict:
         "completion_tokens": a["completion_tokens"] + b["completion_tokens"],
         "latency_ms": a["latency_ms"] + b["latency_ms"],
         "model": a.get("model") or b.get("model"),
+        "requests": a.get("requests", 0) + b.get("requests", 0),
     }
 
 
@@ -315,12 +322,13 @@ Output JSON only — no prose, no markdown fences."""
                     extra_body={"reasoning_effort": FACT_CHECK_EFFORT},
                 )
             except Exception as e:  # noqa: BLE001
+                usage = _add_usage(usage, {**_no_usage(), "requests": 1})   # it was still sent
                 # Sometimes the model spends its whole budget thinking and writes no JSON at all
                 # (Groq answers 400 json_validate_failed). That is random, so try once more.
                 if attempt == 1 and "json_validate_failed" in str(e):
                     continue
                 raise
-            usage = _add_usage(usage, {k: res[k] for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model")})
+            usage = _add_usage(usage, {k: res[k] for k in USAGE_KEYS})
             data = _parse_json_object(res["text"])
             if data is not None:
                 break
@@ -369,12 +377,12 @@ def summarize_with_check(
              "latency_ms", "model", "empty"}.
     """
     raw = _summarize_raw(segments, pause_time, visual_segments)
-    usage = {k: raw[k] for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model")}
+    usage = {k: raw[k] for k in USAGE_KEYS}
     if raw["empty"] or not fact_check:
         return {"summary": raw["text"], "fact_check": None, "empty": raw["empty"], **usage}
 
     fc = fact_check_summary(raw["text"], raw["context"])
-    usage = _add_usage(usage, {k: fc.pop(k) for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model")})
+    usage = _add_usage(usage, {k: fc.pop(k) for k in USAGE_KEYS})
     summary = fc.pop("summary")
     return {"summary": summary, "fact_check": fc, "empty": False, **usage}
 
@@ -523,6 +531,7 @@ Please answer questions based on this transcript content."""
         "completion_tokens": res["completion_tokens"],
         "latency_ms": res["latency_ms"],
         "model": res["model"],
+        "requests": res["requests"],
     }
 
 

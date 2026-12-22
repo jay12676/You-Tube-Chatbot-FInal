@@ -51,7 +51,9 @@ def audio_minutes(e: dict) -> float | None:
 
 
 def plural(n: int, word: str) -> str:
-    return f"{n} {word}" + ("" if n == 1 else "s")
+    if n == 1:
+        return f"{n} {word}"
+    return f"{n} {word[:-1]}ies" if word.endswith("y") else f"{n} {word}s"
 
 
 def usage_line(u: dict) -> str:
@@ -62,6 +64,8 @@ def usage_line(u: dict) -> str:
         amount = f"{(u.get('audio_seconds') or 0) / 60:.1f} min of audio"
     else:
         amount = f"{u.get('input_tokens') or 0:,} tokens in / {u.get('output_tokens') or 0:,} out"
+    if (u.get("requests") or 1) > 1:
+        amount += f" over {u['requests']} requests"
     return f"{name}{model}: {amount} · est. ${u.get('cost_usd') or 0:.5f}"
 
 
@@ -110,13 +114,16 @@ with tab_audit:
     g, m, d = (prov.get(k) or {} for k in ("groq", "gemini", "deepgram"))
     p1, p2, p3 = st.columns(3)
     p1.metric("Groq — summaries & chat", f"{g.get('input_tokens', 0) + g.get('output_tokens', 0):,} tokens",
-              help="Groq writes the summaries, fact-checks and chat answers.")
+              help="Groq writes the summaries, fact-checks and chat answers. A fact-checked summary is 2 "
+                   "requests (the summary, then the check), or 3 if the check had to be retried.")
     p1.caption(f"{g.get('input_tokens', 0):,} in / {g.get('output_tokens', 0):,} out · "
-               f"{plural(g.get('calls', 0), 'call')} · est. ${g.get('cost_usd', 0):.4f}")
+               f"{plural(g.get('requests', g.get('calls', 0)), 'request')} "
+               f"({plural(by_kind.get('chat', 0), 'question')} + {plural(by_kind.get('summary', 0), 'summary')}) · "
+               f"est. ${g.get('cost_usd', 0):.4f}")
     p2.metric("Gemini — visual timeline", f"{m.get('input_tokens', 0) + m.get('output_tokens', 0):,} tokens",
               help="Gemini watches the video to build the visual timeline. Most of its tokens are the video itself.")
     p2.caption(f"{m.get('input_tokens', 0):,} in / {m.get('output_tokens', 0):,} out · "
-               f"{plural(m.get('calls', 0), 'call')} · est. ${m.get('cost_usd', 0):.4f}")
+               f"{plural(m.get('requests', m.get('calls', 0)), 'request')} · est. ${m.get('cost_usd', 0):.4f}")
     p3.metric("Deepgram — speech to text", f"{d.get('audio_seconds', 0) / 60:.1f} min of audio",
               help="Deepgram is only used for videos without YouTube captions. It charges per minute of "
                    "audio, not per token.")

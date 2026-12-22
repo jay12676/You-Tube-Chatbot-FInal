@@ -393,6 +393,7 @@ def summarize_video(request: SummarizeRequest):
             _audit("summary", sid=request.sid, video_id=request.video_id, video_title=request.video_title,
                    answer=res["summary"], model=res.get("model"), latency_ms=res.get("latency_ms"),
                    prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
+                   requests=res.get("requests"),
                    extra={"pause_time": request.pause_time, "fact_check": res.get("fact_check")})
 
         return SummarizeResponse(
@@ -435,6 +436,7 @@ def chat_about_video(request: ChatRequest):
                question=request.question, answer=res["answer"], sources=res["sources"],
                model=res.get("model"), latency_ms=res.get("latency_ms"),
                prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
+               requests=res.get("requests"),
                extra={"pause_time": request.pause_time})
 
         return ChatResponse(answer=res["answer"], sources=res["sources"])

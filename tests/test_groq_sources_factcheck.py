@@ -245,3 +245,35 @@ def test_summarize_with_check_adds_up_usage_and_can_be_turned_off(monkeypatch):
 
     r = gs.summarize_with_check(SEGS, 1.0, [], fact_check=True)          # nothing watched yet
     assert r["summary"] == gs.EMPTY_SUMMARY and r["fact_check"] is None and len(calls) == 1
+
+
+def test_groq_requests_are_counted(monkeypatch):
+    # chat: one request
+    client, _ = _client("Answer.\nSOURCES: 1")
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    assert gs.chat_with_sources("Q?", SEGS, 60, [], VIS)["requests"] == 1
+
+    # fact-checked summary: the summary + the check = 2, and the count stays out of fact_check
+    client, calls = _client("- 30 outlets.", _fc({"claims_checked": 1, "unsupported": []}))
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    r = gs.summarize_with_check(SEGS, 60, VIS, fact_check=True)
+    assert r["requests"] == 2 == len(calls) and "requests" not in r["fact_check"]
+
+    # unreadable check retried once: 3
+    client, calls = _client("- 30 outlets.", "not json", _fc({"claims_checked": 1, "unsupported": []}))
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    assert gs.summarize_with_check(SEGS, 60, VIS)["requests"] == 3 == len(calls)
+
+    # fact-check off: 1
+    client, _ = _client("- 30 outlets.")
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    assert gs.summarize_with_check(SEGS, 60, VIS, fact_check=False)["requests"] == 1
+
+
+def test_a_failed_check_request_is_still_counted(monkeypatch):
+    def create(**kw):
+        raise RuntimeError("json_validate_failed")
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(gs, "_get_client", lambda: fake)
+    r = gs.fact_check_summary(SUMMARY, "ctx")
+    assert r["status"] == "skipped" and r["requests"] == 2           # both attempts were sent

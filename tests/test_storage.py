@@ -134,3 +134,36 @@ def test_gemini_lite_models_are_priced_lower():
     full = st.usage_cost("gemini", 1_000_000, 0, model="gemini-flash-latest")
     lite = st.usage_cost("gemini", 1_000_000, 0, model="gemini-flash-lite-latest")
     assert full == st.GEMINI_PRICE_IN_PER_M and lite == st.GEMINI_LITE_PRICE_IN_PER_M and lite < full
+
+
+def test_requests_are_stored_and_totalled():
+    st.log_event("summary", model="m", prompt_tokens=100, completion_tokens=10, requests=2)
+    st.log_event("chat", model="m", prompt_tokens=50, completion_tokens=5, requests=1)
+    st.log_event("chat", model="m", prompt_tokens=50, completion_tokens=5)          # unknown → 1
+    g = st.event_stats()["by_provider"]["groq"]
+    assert g["calls"] == 3 and g["requests"] == 4
+    assert st.query_events(kind="summary")[0]["usage"][0]["requests"] == 2
+
+
+def test_upgrade_counts_old_fact_checked_summaries_as_two_requests(tmp_path, monkeypatch):
+    import json, sqlite3
+    path = str(tmp_path / "v1.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT,
+        sid TEXT, video_id TEXT, video_title TEXT, question TEXT, answer TEXT, sources TEXT, model TEXT,
+        latency_ms INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER, cost_usd REAL, extra TEXT);
+        CREATE TABLE usage (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER, provider TEXT, model TEXT,
+        input_tokens INTEGER, output_tokens INTEGER, audio_seconds REAL, cost_usd REAL);""")
+    rows = [("summary", {"fact_check": {"status": "revised"}}), ("summary", {"fact_check": {"status": "skipped"}}),
+            ("summary", {"fact_check": None}), ("chat", {"pause_time": 3})]
+    for kind, extra in rows:
+        conn.execute("INSERT INTO events (ts, kind, model, prompt_tokens, completion_tokens, extra) "
+                     "VALUES (1e10, ?, 'm', 100, 10, ?)", (kind, json.dumps(extra, ensure_ascii=False)))
+    conn.commit(); conn.close()
+    monkeypatch.setattr(st, "DB_PATH", path)
+    st._ready_paths.discard(path)
+    by_id = {e["id"]: e["usage"][0]["requests"] for e in st.query_events()}
+    assert [by_id[i] for i in (1, 2, 3, 4)] == [2, 2, 1, 1]     # a skipped check was still sent
+    assert st.event_stats()["by_provider"]["groq"]["requests"] == 6
+    st._ready_paths.discard(path)                                    # running the upgrade again changes nothing
+    assert st.event_stats()["by_provider"]["groq"]["requests"] == 6
