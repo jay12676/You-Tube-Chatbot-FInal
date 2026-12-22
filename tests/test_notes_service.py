@@ -178,3 +178,87 @@ def test_hindi_text_survives_in_pdf(tmp_path):
     assert "Pitches" in text and "Gohana" in text           # Latin still fine
     deva = [c for c in text if "\u0900" <= c <= "\u097f"]
     assert len(deva) >= 15, f"Hindi text was dropped: {text!r}"
+
+
+# ── Other scripts: Indic, Arabic/Urdu, Hebrew, Thai, Chinese/Japanese, Korean ──────────
+
+SCRIPT_SAMPLES = {
+    "Tamil": "வணக்கம் உலகம்", "Telugu": "నమస్కారం", "Kannada": "ನಮಸ್ಕಾರ", "Malayalam": "നമസ്കാരം",
+    "Bengali": "নমস্কার", "Gujarati": "નમસ્તે", "Gurmukhi": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ", "Oriya": "ନମସ୍କାର",
+    "Sinhala": "ආයුබෝවන්", "Thai": "สวัสดีชาวโลก", "Hebrew": "שלום עולם", "Arabic": "مرحبا بالعالم اردو",
+}
+
+
+def test_every_bundled_script_font_exists_and_covers_its_script():
+    from fontTools.ttLib import TTFont
+    from backend.services import notes_service as ns
+    for name, filename, ranges in ns._SCRIPT_FONTS:
+        path = os.path.join(ns._FONTS_DIR, filename)
+        assert os.path.exists(path), filename
+        cmap = TTFont(path).getBestCmap()
+        sample = SCRIPT_SAMPLES.get(name, "")
+        assert all(ord(c) in cmap for c in sample if c != " "), name
+    assert os.path.exists(os.path.join(ns._FONTS_DIR, "NotoSans-OFL.txt"))
+
+
+def test_only_the_fonts_the_text_needs_are_picked(monkeypatch, tmp_path):
+    from backend.services import notes_service as ns
+    monkeypatch.setattr(ns, "FONT_CACHE_DIR", str(tmp_path))
+    assert ns._fonts_for("Plain English — Ελληνικά, Русский") == []        # DejaVu has these
+    names = [n for n, _ in ns._fonts_for("தமிழ் and مرحبا and हिंदी")]
+    assert names == ["Devanagari", "Tamil", "Arabic"]
+
+
+def _fake_download(monkeypatch, ns, payload_path, calls):
+    import io as _io
+
+    class _Resp(_io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): self.close()
+
+    def urlopen(url, timeout=None):
+        calls.append(url)
+        return _Resp(open(payload_path, "rb").read())
+    monkeypatch.setattr(ns.urllib.request, "urlopen", urlopen)
+
+
+def test_cjk_font_is_downloaded_once_then_reused(monkeypatch, tmp_path):
+    from backend.services import notes_service as ns
+    monkeypatch.setattr(ns, "FONT_CACHE_DIR", str(tmp_path))
+    calls = []
+    # stand-in payload: any real font file over 100 KB
+    _fake_download(monkeypatch, ns, os.path.join(ns._FONTS_DIR, "NotoSansArabic-Regular.ttf"), calls)
+    assert [n for n, _ in ns._fonts_for("你好，世界")] == ["CJK"]
+    assert [n for n, _ in ns._fonts_for("中文 日本語 こんにちは")] == ["CJK"]
+    assert len(calls) == 1 and "NotoSansSC" in calls[0]                    # second time: from the cache
+    assert [n for n, _ in ns._fonts_for("안녕하세요")] == ["Korean"] and len(calls) == 2
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".part")]    # no half-written files left
+
+
+def test_a_failed_font_download_never_breaks_the_pdf(monkeypatch, tmp_path):
+    from backend.services import notes_service as ns
+    monkeypatch.setattr(ns, "FONT_CACHE_DIR", str(tmp_path))
+
+    def boom(url, timeout=None):
+        raise OSError("no internet")
+    monkeypatch.setattr(ns.urllib.request, "urlopen", boom)
+    pdf = ns.build_study_notes_pdf({"title": "Notes 你好", "key_takeaways": ["English stays"], "sections": []},
+                                   {}, {"title": "T", "video_id": "x"}, "Whole video")
+    assert pdf[:4] == b"%PDF" and not os.listdir(tmp_path)
+
+
+def test_every_script_survives_in_the_pdf(tmp_path):
+    fitz = pytest.importorskip("fitz")   # PyMuPDF is a dev-only tool; skip if absent
+    from backend.services.notes_service import build_study_notes_pdf
+    notes = {"title": "Study Notes", "key_takeaways": [f"{k}: {v}" for k, v in SCRIPT_SAMPLES.items()],
+             "sections": []}
+    pdf = build_study_notes_pdf(notes, {}, {"title": "Many scripts", "video_id": "x"}, "Whole video")
+    p = tmp_path / "s.pdf"
+    p.write_bytes(pdf)
+    text = fitz.open(str(p)).load_page(0).get_text()
+    from backend.services import notes_service as ns
+    for name, _, ranges in ns._SCRIPT_FONTS:
+        if name in SCRIPT_SAMPLES:
+            # Arabic comes back as its joined (presentation) forms, which live in FB50-FEFF
+            ok = ns._uses(text, ranges)
+            assert ok, f"{name} text was dropped"
