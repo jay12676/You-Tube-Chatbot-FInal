@@ -65,6 +65,20 @@ def _script_matches(text: str, lang_code: str) -> bool:
     return native / len(letters) >= 0.3
 
 
+class CaptionsBlocked(Exception):
+    """YouTube refused the caption request (too many requests from this computer's IP)."""
+
+
+def _is_blocked(e: Exception) -> bool:
+    try:
+        from youtube_transcript_api import RequestBlocked   # IpBlocked is a subclass
+    except ImportError:  # pragma: no cover - older library
+        RequestBlocked = ()
+    msg = str(e).lower()
+    return (isinstance(e, RequestBlocked) or "blocking requests from your ip" in msg
+            or "too many requests" in msg)
+
+
 def get_youtube_captions(video_id: str) -> dict | None:
     """
     Fetch YouTube captions for the given video ID.
@@ -80,6 +94,9 @@ def get_youtube_captions(video_id: str) -> dict | None:
             "detected_language": str,
         }
         or None if no captions are available at all.
+
+    Raises CaptionsBlocked when YouTube is refusing requests from this computer, so
+    the caller can tell the user it is a temporary limit, not a video without captions.
     """
     api = YouTubeTranscriptApi()
 
@@ -87,6 +104,9 @@ def get_youtube_captions(video_id: str) -> dict | None:
     try:
         transcript_list = api.list(video_id)
     except Exception as e:
+        if _is_blocked(e):
+            print(f"[Captions] YouTube is blocking caption requests ({type(e).__name__})")
+            raise CaptionsBlocked(str(e)) from e
         print(f"[Captions] Could not list transcripts for {video_id}: {e}")
         return None
 
@@ -157,6 +177,8 @@ def get_youtube_captions(video_id: str) -> dict | None:
             try:
                 fetched = list(t.fetch())
             except Exception as e:
+                if _is_blocked(e):
+                    raise CaptionsBlocked(str(e)) from e
                 print(f"[Captions] fetch {code}/{variant} failed: {e}")
                 continue
             sample = " ".join(getattr(s, "text", "") for s in fetched[:40])
@@ -180,6 +202,8 @@ def get_youtube_captions(video_id: str) -> dict | None:
             detected_language = (getattr(fetched, "language_code", None)
                                  or original_lang or fetch_order[0])
         except Exception as e:
+            if _is_blocked(e):
+                raise CaptionsBlocked(str(e)) from e
             print(f"[Captions] Fetch failed: {e}")
             return None
 

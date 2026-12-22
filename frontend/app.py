@@ -1157,6 +1157,8 @@ if "from_cache" not in st.session_state:
     st.session_state.from_cache = False       # this video was loaded from the saved copy
 if "cached_at" not in st.session_state:
     st.session_state.cached_at = None
+if "load_notices" not in st.session_state:
+    st.session_state.load_notices = []         # plain-language warnings from the last load
 if "retranscribe" not in st.session_state:
     st.session_state.retranscribe = False     # the "Re-transcribe" button was pressed
 if "force_refresh" not in st.session_state:
@@ -1289,6 +1291,7 @@ if _url_to_transcribe:
     else:
         st.session_state.is_loading = True
         st.session_state.load_error = None
+        st.session_state.load_notices = []
         st.session_state.transcript_data = None
         st.session_state.visual_segments = []
         st.session_state.notes_pdf = None
@@ -1334,6 +1337,7 @@ if _url_to_transcribe:
                 st.session_state.full_text = data["full_text"]
                 st.session_state.from_cache = bool(data.get("from_cache"))
                 st.session_state.cached_at = data.get("cached_at")
+                st.session_state.load_notices = data.get("notices") or []
                 st.session_state.is_loading = False
                 progress_container.empty()
                 st.rerun()
@@ -1441,13 +1445,19 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
     </div>
     """, unsafe_allow_html=True)
 
-    if st.session_state.from_cache:
+    # Why something is missing or may be wrong (YouTube limit, unsupported language,
+    # daily AI limit), so a temporary problem doesn't look like a broken app.
+    for _note in st.session_state.load_notices:
+        (st.warning if _note.startswith("⚠️") else st.info)(_note)
+
+    if st.session_state.from_cache or st.session_state.load_notices:
         _cc1, _cc2 = st.columns([5, 1])
         with _cc1:
-            st.caption(
-                f"⚡ Loaded from your saved copy (saved {saved_ago(st.session_state.cached_at)}) — "
-                "instant, and no AI quota was used."
-            )
+            if st.session_state.from_cache:
+                st.caption(
+                    f"⚡ Loaded from your saved copy (saved {saved_ago(st.session_state.cached_at)}) — "
+                    "instant, and no AI quota was used."
+                )
         with _cc2:
             if st.button("🔄 Re-transcribe", key="retranscribe_btn", use_container_width=True,
                          help="Ignore the saved copy and transcribe this video again"):

@@ -240,17 +240,19 @@ async def analyze_video_visuals_detailed(youtube_url: str, duration: int) -> dic
     """
     Like analyze_video_visuals, plus what it cost:
     {"segments": [...], "usage": {provider, model, input_tokens, output_tokens} | None,
-     "latency_ms": int}. usage is None when Gemini was never reached (no key, quota error).
+     "latency_ms": int, "problem": None | "no_key" | "quota" | "failed"}.
+    usage is None when Gemini was never reached (no key, quota error); "problem" says
+    why there are no segments, so the UI can tell the user.
     """
     started = time.perf_counter()
 
-    def done(segments, usage=None):
-        return {"segments": segments, "usage": usage,
+    def done(segments, usage=None, problem=None):
+        return {"segments": segments, "usage": usage, "problem": problem,
                 "latency_ms": int((time.perf_counter() - started) * 1000)}
 
     if not os.getenv("GEMINI_API_KEY"):
         print("[Vision] GEMINI_API_KEY not set — skipping visual analysis")
-        return done([])
+        return done([], problem="no_key")
     clean_url = _normalize_youtube_url(youtube_url)
     # Gemini regularly answers 503 "high demand" for a few seconds. Retry those
     # (only those — quota/429 and other errors fail fast) with a short backoff.
@@ -271,5 +273,6 @@ async def analyze_video_visuals_detailed(youtube_url: str, duration: int) -> dic
                 await asyncio.sleep(delays[attempt])
                 continue
             print(f"[Vision] Analysis failed ({type(e).__name__}: {e}) — continuing audio-only")
-            return done([])
-    return done([])
+            quota = "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower()
+            return done([], problem="quota" if quota else "failed")
+    return done([], problem="failed")

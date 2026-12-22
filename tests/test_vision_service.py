@@ -158,3 +158,22 @@ def test_gemini_is_told_the_gap_for_this_video(monkeypatch):
     monkeypatch.setattr(vs, "_call_gemini", fake_call)
     asyncio.run(vs.analyze_video_visuals_detailed("https://youtu.be/abc", 3600))
     assert "these 60 consecutive windows of 60 seconds" in seen["prompt"]
+
+
+def test_gemini_problem_says_quota_or_failed(monkeypatch):
+    import asyncio
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+
+    def quota(url, *_):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED: You exceeded your current quota")
+    monkeypatch.setattr(vs, "_call_gemini", quota)
+    out = asyncio.run(vs.analyze_video_visuals_detailed("https://youtu.be/abc", 600))
+    assert out["segments"] == [] and out["problem"] == "quota"
+
+    def other(url, *_):
+        raise RuntimeError("400 INVALID_ARGUMENT")
+    monkeypatch.setattr(vs, "_call_gemini", other)
+    assert asyncio.run(vs.analyze_video_visuals_detailed("https://youtu.be/abc", 600))["problem"] == "failed"
+
+    monkeypatch.delenv("GEMINI_API_KEY")
+    assert asyncio.run(vs.analyze_video_visuals_detailed("https://youtu.be/abc", 600))["problem"] == "no_key"

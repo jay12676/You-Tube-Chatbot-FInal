@@ -29,7 +29,7 @@ from backend.services.youtube_service import (
     get_frame_stream_url,
 )
 from backend.services.deepgram_service import transcribe_audio
-from backend.services.caption_service import get_youtube_captions
+from backend.services.caption_service import get_youtube_captions, CaptionsBlocked
 from backend.services.groq_service import (
     summarize_with_check, fact_check_for, chat_with_sources, generate_study_notes,
 )
@@ -119,6 +119,7 @@ class TranscriptResponse(BaseModel):
     detected_language: str
     from_cache: bool = False             # True when served from the saved copy
     cached_at: float | None = None       # when that copy was saved (unix seconds)
+    notices: list[str] = []              # plain-language warnings (YouTube limit, etc.)
 
 
 class SummarizeRequest(BaseModel):
@@ -239,13 +240,21 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
     Blocking calls are off-loaded to threads so they run in parallel with vision.
     """
     print("[API] Trying YouTube captions first...")
-    transcript_result = await asyncio.to_thread(get_youtube_captions, video_info["id"])
+    blocked = False
+    try:
+        transcript_result = await asyncio.to_thread(get_youtube_captions, video_info["id"])
+    except CaptionsBlocked:
+        blocked = True
+        transcript_result = None
 
     if transcript_result:
         print(f"[API] YouTube captions found: {len(transcript_result['segments'])} segments")
-        return {**transcript_result, "source": "captions"}
+        return {**transcript_result, "source": "captions", "captions_blocked": False}
 
-    print("[API] No YouTube captions — falling back to Deepgram...")
+    if blocked:
+        print("[API] YouTube is limiting caption requests — falling back to Deepgram...")
+    else:
+        print("[API] No YouTube captions — falling back to Deepgram...")
     audio_path = await asyncio.to_thread(download_audio, url, video_info["id"])
     print(f"[API] Audio saved: {audio_path}")
 
@@ -260,9 +269,85 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
         except Exception as cleanup_err:
             print(f"[API] Warning: Could not delete audio file: {cleanup_err}")
 
-    print(f"[API] Deepgram transcription: {len(transcript_result['segments'])} segments, "
-          f"{len(transcript_result.get('words', []))} words")
-    return {**transcript_result, "source": "deepgram"}
+    n_words = len(transcript_result.get("words", []))
+    print(f"[API] Deepgram transcription: {len(transcript_result['segments'])} segments, {n_words} words")
+    seconds = float(transcript_result.get("audio_seconds") or video_info.get("duration") or 0)
+    return {**transcript_result, "source": "deepgram", "captions_blocked": blocked,
+            "n_words": n_words, "few_words": _too_few_words(n_words, seconds)}
+
+
+# Normal speech is 100-150 words a minute. Under this many over a video of at least two
+# minutes, speech-to-text almost certainly did not understand the language (a Tamil film
+# came back as 11 "Indonesian" words in 20 minutes) — or the video has very little speech.
+FEW_WORDS_PER_MIN = 10
+
+
+def _too_few_words(n_words: int, seconds: float) -> bool:
+    return seconds >= 120 and n_words < FEW_WORDS_PER_MIN * seconds / 60
+
+
+_LANG_NAMES = {
+    "en": "English", "hi": "Hindi", "ta": "Tamil", "te": "Telugu", "id": "Indonesian",
+    "ms": "Malay", "es": "Spanish", "fr": "French", "de": "German", "pt": "Portuguese",
+    "ru": "Russian", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "ar": "Arabic",
+    "it": "Italian", "nl": "Dutch", "tr": "Turkish", "bn": "Bengali", "ur": "Urdu",
+}
+
+
+def _lang_name(code: str) -> str:
+    code = (code or "").split("-")[0].lower()
+    return _LANG_NAMES.get(code, code.upper() or "unknown")
+
+
+def _fmt_clock(seconds: float) -> str:
+    s = int(seconds or 0)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def _saved_on(ts: float | None) -> str:
+    return time.strftime("%d %b", time.localtime(ts)) if ts else "earlier"
+
+
+def _transcript_notices(result: dict, duration: float, kept_saved_on: str | None) -> list[str]:
+    """Plain-language warnings about the transcript for the UI (empty when all went well)."""
+    notes = []
+    blocked = result.get("captions_blocked")
+    few = result.get("few_words")
+    n_words = result.get("n_words", len(result.get("words", [])))   # the NEW result's count
+    if kept_saved_on:
+        why = []
+        if blocked:
+            why.append("YouTube is temporarily blocking caption requests from this computer "
+                       "(too many requests)")
+        if few:
+            why.append(f"speech-to-text found almost no words ({n_words} in {_fmt_clock(duration)})")
+        reason = " and ".join(why) or "the new transcript was much shorter than before"
+        notes.append(f"⚠️ {reason[0].upper() + reason[1:]}, so your saved transcript from "
+                     f"{kept_saved_on} was kept. Try 🔄 Re-transcribe again in a few hours.")
+        return notes
+    if blocked:
+        notes.append("⚠️ YouTube is temporarily blocking caption requests from this computer "
+                     "(too many requests), so this transcript comes from speech-to-text instead "
+                     "and may be less accurate. Try 🔄 Re-transcribe in a few hours to get "
+                     "YouTube's captions.")
+    if few:
+        notes.append(f"⚠️ Speech-to-text found almost no words ({n_words} in "
+                     f"{_fmt_clock(duration)}). Either the video has very little speech, or its "
+                     f"language isn't supported (it guessed: "
+                     f"{_lang_name(result.get('detected_language', ''))}). The transcript is "
+                     "probably empty or wrong.")
+    return notes
+
+
+def _visual_notice(problem: str | None, kept_saved_on: str | None) -> list[str]:
+    if problem not in ("quota", "failed"):
+        return []
+    why = ("the daily Gemini limit is reached" if problem == "quota"
+           else "Gemini could not analyse the video this time")
+    if kept_saved_on:
+        return [f"ℹ️ No new visual timeline ({why}), so the saved one from {kept_saved_on} was kept."]
+    return [f"ℹ️ The visual timeline isn't available right now: {why}. "
+            + ("It works again tomorrow." if problem == "quota" else "Try 🔄 Re-transcribe later.")]
 
 
 def _transcribe_usage(transcript_result: dict, vision: dict | None) -> list[dict]:
@@ -283,7 +368,7 @@ async def _serve_cached(request: TranscribeRequest, cached: dict) -> TranscriptR
     vision = None
     if not visuals and time.time() - cached["visuals_tried_at"] > storage.VISUAL_RETRY_SECONDS:
         try:
-            vision = await analyze_video_visuals_detailed(request.url, 0)
+            vision = await analyze_video_visuals_detailed(request.url, cached["duration"])
             visuals = vision["segments"]
         except Exception as e:  # noqa: BLE001 - visuals are best-effort
             print(f"[API] Visual retry failed ({type(e).__name__}: {e})")
@@ -327,16 +412,18 @@ async def transcribe_video(request: TranscribeRequest):
             if cached and (cached["segments"] or cached["visuals"]):
                 return await _serve_cached(request, cached)
 
-        # Step 1: Kick off visual analysis immediately — it only needs the URL,
-        # not the metadata, so it overlaps the (blocking) metadata + audio work.
+        # Step 1: Metadata first — the visual analysis needs the video's length to cut
+        # it into fixed windows (without it Gemini picks a few long, uneven moments).
         print(f"[API] Loading video: {request.url}")
         started = time.perf_counter()
-        vision_task = asyncio.create_task(analyze_video_visuals_detailed(request.url, 0))
+        video_info = await asyncio.to_thread(extract_video_info, request.url)
+        print(f"[API] Video: {video_info['title']} (duration: {video_info['duration']}s)", flush=True)
 
-        # Step 2: Extract metadata + run the audio transcript pipeline.
+        # Step 2: Visual analysis and the audio transcript run at the same time.
+        vision_task = asyncio.create_task(
+            analyze_video_visuals_detailed(request.url, video_info["duration"])
+        )
         try:
-            video_info = await asyncio.to_thread(extract_video_info, request.url)
-            print(f"[API] Video: {video_info['title']} (duration: {video_info['duration']}s)", flush=True)
             transcript_result = await _get_audio_transcript(request.url, video_info)
         except BaseException:
             vision_task.cancel()  # don't leave the Gemini call running orphaned
@@ -346,8 +433,32 @@ async def transcribe_video(request: TranscribeRequest):
         vision = await vision_task
         visual_segments = vision["segments"]
 
-        # Step 4: Save a copy so the next visit to this video is instant.
-        if transcript_result["segments"] or visual_segments:
+        # Step 4: Never replace a good saved copy with a much worse one (e.g. YouTube
+        # blocked the captions and speech-to-text returned a few junk words).
+        old = await asyncio.to_thread(_safe, storage.get_video, video_info["id"], 0)
+        kept_transcript_on = kept_visuals_on = None
+        if old and old["full_text"] and (
+            len(transcript_result["full_text"]) < 0.5 * len(old["full_text"])
+        ):
+            print(f"[API] New transcript is much shorter than the saved one "
+                  f"({len(transcript_result['full_text'])} vs {len(old['full_text'])} chars) — keeping the saved one")
+            kept_transcript_on = _saved_on(old["updated_at"])
+            transcript_result = {**transcript_result, "segments": old["segments"],
+                                 "words": old["words"], "full_text": old["full_text"],
+                                 "detected_language": old["language"]}
+        if old and old["visuals"] and not visual_segments:
+            kept_visuals_on = _saved_on(old["updated_at"])
+            visual_segments = old["visuals"]
+
+        notices = (_transcript_notices(transcript_result, video_info["duration"], kept_transcript_on)
+                   + _visual_notice(vision.get("problem"), kept_visuals_on))
+
+        # Save a copy so the next visit is instant — except a near-empty transcript made
+        # while YouTube was blocking us: that limit is temporary, so the next visit should
+        # try the captions again instead of reusing junk for 30 days.
+        temporary_junk = (not kept_transcript_on and transcript_result.get("captions_blocked")
+                          and transcript_result.get("few_words"))
+        if (transcript_result["segments"] or visual_segments) and not temporary_junk:
             await asyncio.to_thread(
                 _safe, storage.save_video, video_info["id"],
                 title=video_info["title"], duration=video_info["duration"],
@@ -360,7 +471,10 @@ async def transcribe_video(request: TranscribeRequest):
                usage=_transcribe_usage(transcript_result, vision),
                extra={"segments": len(transcript_result["segments"]), "visuals": len(visual_segments),
                       "language": transcript_result["detected_language"], "refresh": request.refresh,
-                      "transcript_source": transcript_result.get("source")})
+                      "transcript_source": transcript_result.get("source"),
+                      "captions_blocked": bool(transcript_result.get("captions_blocked")),
+                      "kept_saved_transcript": bool(kept_transcript_on),
+                      "vision_problem": vision.get("problem")})
 
         # Step 5: Return combined response
         return TranscriptResponse(
@@ -379,6 +493,7 @@ async def transcribe_video(request: TranscribeRequest):
             ],
             full_text=transcript_result["full_text"],
             detected_language=transcript_result["detected_language"],
+            notices=notices,
         )
 
     except ValueError as e:

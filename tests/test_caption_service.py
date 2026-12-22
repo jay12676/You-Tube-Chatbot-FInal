@@ -143,3 +143,27 @@ def test_clean_caption_text_strips_tags_and_music_notes():
     assert clean_caption_text("♪ Never gonna give you up ♪") == "Never gonna give you up"
     assert clean_caption_text("Hello [Applause] world") == "Hello world"
     assert clean_caption_text("सर पिज़्ज़ा गलेरिया") == "सर पिज़्ज़ा गलेरिया"   # speech untouched
+
+
+def test_youtube_blocking_is_reported_not_treated_as_no_captions(monkeypatch):
+    import pytest
+    from backend.services import caption_service as cs
+
+    class Api:
+        def list(self, vid):
+            raise Exception("YouTube is blocking requests from your IP. This usually is due to ...")
+
+    monkeypatch.setattr(cs, "YouTubeTranscriptApi", Api)
+    with pytest.raises(cs.CaptionsBlocked):
+        cs.get_youtube_captions("abcdefghijk")
+
+
+def test_other_listing_errors_still_mean_no_captions(monkeypatch):
+    from backend.services import caption_service as cs
+
+    class Api:
+        def list(self, vid):
+            raise Exception("Subtitles are disabled for this video")
+
+    monkeypatch.setattr(cs, "YouTubeTranscriptApi", Api)
+    assert cs.get_youtube_captions("abcdefghijk") is None
