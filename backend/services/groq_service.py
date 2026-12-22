@@ -5,6 +5,8 @@ Uses Groq's ultra-fast inference (default model: openai/gpt-oss-120b).
 
 import json
 import os
+import re
+import time
 from groq import Groq
 from dotenv import load_dotenv
 
@@ -12,6 +14,14 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env
 
 # Model — override via GROQ_MODEL env var
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+# How hard the fact-checker "thinks" (low | medium | high). Higher catches more guesses
+# but is slower and uses more tokens.
+FACT_CHECK_EFFORT = os.getenv("FACT_CHECK_EFFORT", "low")
+
+# Cap for the summary. The model is a reasoning model: part of this budget goes on its
+# private "thinking", so 1024 sometimes cut the summary off mid-sentence.
+SUMMARY_MAX_TOKENS = 2048
 
 
 def _get_client() -> Groq:
@@ -57,34 +67,61 @@ def _build_context(
     return "\n".join(r[2] for r in rows)
 
 
-def summarize_transcript(
+def _usage(response) -> tuple[int, int]:
+    """(prompt_tokens, completion_tokens) from a Groq response; zeros if absent."""
+    u = getattr(response, "usage", None)
+    return int(getattr(u, "prompt_tokens", 0) or 0), int(getattr(u, "completion_tokens", 0) or 0)
+
+
+def _complete(messages: list[dict], **kwargs) -> dict:
+    """One Groq call, returning the text plus what the audit trail needs."""
+    client = _get_client()
+    t0 = time.perf_counter()
+    response = client.chat.completions.create(model=MODEL, messages=messages, **kwargs)
+    pt, ct = _usage(response)
+    return {
+        "text": response.choices[0].message.content or "",
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "latency_ms": int((time.perf_counter() - t0) * 1000),
+        "model": MODEL,
+    }
+
+
+def _no_usage() -> dict:
+    return {"prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0, "model": MODEL}
+
+
+def _add_usage(a: dict, b: dict) -> dict:
+    return {
+        "prompt_tokens": a["prompt_tokens"] + b["prompt_tokens"],
+        "completion_tokens": a["completion_tokens"] + b["completion_tokens"],
+        "latency_ms": a["latency_ms"] + b["latency_ms"],
+        "model": a.get("model") or b.get("model"),
+    }
+
+
+EMPTY_SUMMARY = "No transcript content found up to this point."
+
+
+def _summarize_raw(
     segments: list[dict],
     pause_time: float,
     visual_segments: list[dict] | None = None,
-) -> str:
-    """
-    Generate a concise summary of transcript segments up to the pause point.
-
-    Args:
-        segments: List of {"text": str, "start": float, "end": float}
-        pause_time: The time (in seconds) where the user paused
-
-    Returns:
-        Summary string
-    """
+) -> dict:
+    """Summary text + usage + the context it was written from (used by the fact-check)."""
     # Consider both spoken and on-screen visual content up to the pause point,
     # so visuals-only videos (no speech) still get summarised.
     watched_segments = [s for s in segments if s["start"] <= pause_time]
     watched_visuals = [v for v in (visual_segments or []) if v["start"] <= pause_time]
 
     if not watched_segments and not watched_visuals:
-        return "No transcript content found up to this point."
+        return {"text": EMPTY_SUMMARY, "empty": True, "context": "", **_no_usage()}
 
     # Build chronological transcript (spoken + on-screen visuals)
     transcript_text = _build_context(segments, visual_segments, pause_time)
     time_str = _format_timestamp(pause_time)
 
-    # Build the prompt
     system_prompt = (
         "You are an AI assistant helping a student understand a YouTube video. "
         "Your job is to provide clear, well-organized summaries that capture the "
@@ -104,59 +141,350 @@ Please provide a clear, concise summary of the key points covered so far:
 - Keep it educational and easy to understand
 - Be concise but don't miss important points"""
 
-    client = _get_client()
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+    res = _complete(
+        [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
         temperature=0.3,
-        max_tokens=1024,
+        max_tokens=SUMMARY_MAX_TOKENS,
     )
+    res["empty"] = False
+    res["context"] = transcript_text
+    return res
 
-    return response.choices[0].message.content
+
+def summarize_transcript(
+    segments: list[dict],
+    pause_time: float,
+    visual_segments: list[dict] | None = None,
+) -> str:
+    """
+    Generate a concise summary of transcript segments up to the pause point.
+
+    Args:
+        segments: List of {"text": str, "start": float, "end": float}
+        pause_time: The time (in seconds) where the user paused
+
+    Returns:
+        Summary string
+    """
+    return _summarize_raw(segments, pause_time, visual_segments)["text"]
 
 
-def chat_with_context(
+def _parse_json_object(text: str) -> dict | None:
+    """Parse a JSON object from model output, tolerating ``` fences and stray prose."""
+    t = (text or "").strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.I).strip()
+    try:
+        data = json.loads(t)
+    except ValueError:
+        m = re.search(r"\{.*\}", t, re.S)
+        if not m:
+            return None
+        try:
+            data = json.loads(m.group(0))
+        except ValueError:
+            return None
+    return data if isinstance(data, dict) else None
+
+
+# ── removing unsupported statements from a summary ───────────────────────────
+# The checker only REPORTS exact quotes; plain code does the deleting, so the model can
+# never rewrite or damage the rest of the summary.
+
+_MD_CHARS = set("*_`#")
+_TYPO = {"\u2011": "-", "\u2013": "-", "\u2014": "-", "\u2019": "'", "\u2018": "'",
+         "\u201c": '"', "\u201d": '"', "\u00a0": " "}
+_MIN_QUOTE_CHARS = 12          # shorter quotes are too ambiguous to delete safely
+
+
+def _norm_with_map(text: str) -> tuple[str, list[int]]:
+    """Lower-cased text with markdown marks and fancy punctuation flattened, plus a list
+    mapping each kept character back to its index in the original text."""
+    out: list[str] = []
+    idx: list[int] = []
+    prev_space = True
+    for i, ch in enumerate(text):
+        if ch in _MD_CHARS:
+            continue
+        ch = _TYPO.get(ch, ch)
+        if ch.isspace():
+            if prev_space:
+                continue
+            ch, prev_space = " ", True
+        else:
+            prev_space = False
+        out.append(ch.lower())
+        idx.append(i)
+    return "".join(out), idx
+
+
+def _strip_quote_from_line(line: str, quote: str) -> str | None:
+    """Remove `quote` from one line. Returns the new line ('' = drop the whole line),
+    or None if the quote is not in this line."""
+    nl, idx = _norm_with_map(line)
+    nq, _ = _norm_with_map(quote)
+    nq = nq.strip().rstrip(".…").strip()
+    if len(nq) < _MIN_QUOTE_CHARS:
+        return None
+    pos = nl.find(nq)
+    if pos < 0:
+        return None
+    # Most of the line is the unsupported claim -> drop the whole bullet.
+    if len(nq) >= 0.5 * len(nl.strip(" -•*.0123456789")):
+        return ""
+    new = line[:idx[pos]] + line[idx[pos + len(nq) - 1] + 1:]
+    new = re.sub(r"\(\s*\)|\[\s*\]", "", new)            # brackets left empty
+    new = re.sub(r"\s*[,;:\u2013\u2014-]\s*$", "", new)      # dangling separator
+    new = re.sub(r"[ \t]{2,}", " ", new).rstrip()
+    return new
+
+
+def _remove_quotes(summary: str, quotes: list[str]) -> tuple[str, list[bool]]:
+    """Delete each quoted statement from `summary`. Returns (new_summary, found_flags)."""
+    lines = summary.split("\n")
+    found: list[bool] = []
+    for q in quotes:
+        hit = False
+        for i, line in enumerate(lines):
+            new = _strip_quote_from_line(line, q)
+            if new is not None:
+                lines[i] = new
+                hit = True
+                break
+        found.append(hit)
+    kept = [ln for ln, orig in zip(lines, summary.split("\n")) if ln.strip() or not orig.strip()]
+    text = "\n".join(kept)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text, found
+
+
+def fact_check_summary(summary: str, context: str) -> dict:
+    """
+    Check every claim in `summary` against the transcript `context` it was written
+    from, and delete anything the video never actually says.
+
+    Returns {"summary": str, "status": "clean"|"revised"|"flagged"|"skipped",
+             "checked": int, "removed": [{"claim", "reason"}], "kept": [{"claim", "reason"}],
+             "reason": str, **usage}.
+      removed - unsupported statements that were deleted from the summary
+      kept    - unsupported statements the checker found but that could not be located
+                in the text to delete, so they are still in the summary (shown as a warning)
+    Never raises: on any failure the original summary is returned with status "skipped".
+    """
+    def _result(text: str, status: str, usage: dict, **kw) -> dict:
+        return {"summary": text, "status": status, "checked": kw.get("checked", 0),
+                "removed": kw.get("removed", []), "kept": kw.get("kept", []),
+                "reason": kw.get("reason", ""), **usage}
+
+    system_prompt = (
+        "You are a strict fact-checker. You are given a transcript of a video (spoken lines "
+        "plus [VISUAL ...] lines describing the screen) and a summary written from it. "
+        "Find statements in the summary that the transcript does not support. Respond with JSON only."
+    )
+    user_prompt = f"""TRANSCRIPT:
+{context}
+
+SUMMARY TO CHECK:
+{summary}
+
+Go through the factual statements in the summary. A statement is SUPPORTED only if the transcript says it
+or it is a plain restatement of what was said. It is UNSUPPORTED if it is a guess (words like "likely",
+"probably", "implying", "implies"), a calculation or conclusion the speakers never stated, or outside
+knowledge that is not in the transcript.
+
+Return STRICT JSON with exactly this shape:
+{{"claims_checked": <int>,
+  "unsupported": [{{"quote": "...", "reason": "..."}}]}}
+
+For each unsupported statement, "quote" must be copied EXACTLY, character for character, from the summary
+above: the whole bullet if the whole bullet is unsupported, or only the unsupported clause if just part of
+a bullet is. "reason" is one short sentence. If every statement is supported, "unsupported" is an empty list.
+Output JSON only — no prose, no markdown fences."""
+
+    usage = _no_usage()
+    try:
+        data = None
+        for attempt in (1, 2):
+            try:
+                res = _complete(
+                    [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                    temperature=0.0,
+                    max_tokens=4000,
+                    response_format={"type": "json_object"},
+                    # A fact-check needs little "thinking"; low effort is faster and leaves token
+                    # budget for the answer instead of exhausting it on reasoning.
+                    extra_body={"reasoning_effort": FACT_CHECK_EFFORT},
+                )
+            except Exception as e:  # noqa: BLE001
+                # Sometimes the model spends its whole budget thinking and writes no JSON at all
+                # (Groq answers 400 json_validate_failed). That is random, so try once more.
+                if attempt == 1 and "json_validate_failed" in str(e):
+                    continue
+                raise
+            usage = _add_usage(usage, {k: res[k] for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model")})
+            data = _parse_json_object(res["text"])
+            if data is not None:
+                break
+        if data is None:
+            return _result(summary, "skipped", usage, reason="the checker's answer could not be read")
+
+        try:
+            checked = max(0, int(data.get("claims_checked") or 0))
+        except (TypeError, ValueError):
+            checked = 0
+        items = []
+        for item in data.get("unsupported") or []:
+            if isinstance(item, dict):
+                quote = str(item.get("quote") or item.get("claim") or "").strip()
+                why = str(item.get("reason", "")).strip()
+            else:
+                quote, why = str(item).strip(), ""
+            if quote:
+                items.append({"claim": quote, "reason": why})
+
+        if not items:
+            return _result(summary, "clean", usage, checked=checked)
+
+        new_summary, found = _remove_quotes(summary, [i["claim"] for i in items])
+        removed = [i for i, ok in zip(items, found) if ok]
+        kept = [i for i, ok in zip(items, found) if not ok]
+        if removed:
+            return _result(new_summary, "revised", usage, checked=checked, removed=removed, kept=kept)
+        return _result(summary, "flagged", usage, checked=checked, kept=kept)
+
+    except Exception as e:  # noqa: BLE001 - the fact-check must never break the summary
+        print(f"[FactCheck] skipped ({type(e).__name__}: {e})")
+        return _result(summary, "skipped", usage, reason=f"{type(e).__name__}")
+
+
+def summarize_with_check(
+    segments: list[dict],
+    pause_time: float,
+    visual_segments: list[dict] | None = None,
+    fact_check: bool = True,
+) -> dict:
+    """
+    Summary plus (optionally) a second AI pass that removes unsupported claims.
+
+    Returns {"summary", "fact_check": dict|None, "prompt_tokens", "completion_tokens",
+             "latency_ms", "model", "empty"}.
+    """
+    raw = _summarize_raw(segments, pause_time, visual_segments)
+    usage = {k: raw[k] for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model")}
+    if raw["empty"] or not fact_check:
+        return {"summary": raw["text"], "fact_check": None, "empty": raw["empty"], **usage}
+
+    fc = fact_check_summary(raw["text"], raw["context"])
+    usage = _add_usage(usage, {k: fc.pop(k) for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model")})
+    summary = fc.pop("summary")
+    return {"summary": summary, "fact_check": fc, "empty": False, **usage}
+
+
+def _build_indexed_context(
+    segments: list[dict],
+    visual_segments: list[dict] | None,
+    pause_time: float,
+) -> tuple[str, dict[int, dict]]:
+    """
+    Like _build_context, but every line is numbered ("[L12 03:27] text") so the model
+    can say which lines an answer came from. Returns (text, {line_number: line_info}).
+    """
+    rows: list[tuple[float, int, str, str]] = []
+    for s in segments:
+        if s["start"] <= pause_time:
+            rows.append((s["start"], 0, "spoken", s["text"]))
+    for v in (visual_segments or []):
+        if v["start"] <= pause_time:
+            rows.append((v["start"], 1, "visual", f"{v['label']}: {v['description']}"))
+    rows.sort(key=lambda r: (r[0], r[1]))
+
+    out: list[str] = []
+    index: dict[int, dict] = {}
+    for n, (start, _o, kind, text) in enumerate(rows, 1):
+        ts = _format_timestamp(start)
+        tag = f"VISUAL {ts}" if kind == "visual" else ts
+        out.append(f"[L{n} {tag}] {text}")
+        index[n] = {"start": float(start), "time": ts, "text": text, "kind": kind}
+    return "\n".join(out), index
+
+
+# The model is asked to end with "SOURCES: 12, 15" on its own line, but in practice it often
+# puts it at the end of the answer's last line instead — so match it anywhere on a line, and
+# accept it only if what follows really is just line numbers (or "none").
+_SOURCES_TAIL = re.compile(r"(?im)[ \t>*_-]*\bsources?\s*:[ \t]*([^\n]*)$")
+_ONLY_REFS = re.compile(r"(?i)\s*(?:none|n/?a|(?:\[?\s*L?\d+\s*\]?[\s,;&]*(?:and\b)?\s*)+)\s*[.*_]*\s*")
+_INLINE_REF = re.compile(r"\s*\[L\d+[^\]]*\]")
+MAX_SOURCES = 5
+
+
+def _split_answer_and_sources(raw: str, index: dict[int, dict]) -> tuple[str, list[dict]]:
+    """Separate the answer from its trailing 'SOURCES: 12, 15' marker and look the lines up."""
+    answer = raw or ""
+    numbers: list[int] = []
+    # Walk the candidates from the end; the last one that is purely line numbers is the marker.
+    for m in reversed(list(_SOURCES_TAIL.finditer(answer))):
+        starts_a_line = m.start() == 0 or answer[m.start() - 1] == "\n"
+        # On its own line the marker is trusted as-is; mid-sentence it must be just numbers/"none".
+        if starts_a_line or _ONLY_REFS.fullmatch(m.group(1)):
+            numbers = [int(x) for x in re.findall(r"\d+", m.group(1))]
+            answer = answer[:m.start()] + answer[m.end():]
+            break
+    answer = _INLINE_REF.sub("", answer).strip()
+
+    sources: list[dict] = []
+    seen: set[int] = set()
+    for n in numbers:
+        if n in index and n not in seen:
+            seen.add(n)
+            line = index[n]
+            sources.append({
+                "start": line["start"], "time": line["time"], "kind": line["kind"],
+                "text": line["text"][:220],
+            })
+        if len(sources) >= MAX_SOURCES:
+            break
+    sources.sort(key=lambda x: x["start"])
+    return answer, sources
+
+
+def chat_with_sources(
     question: str,
     segments: list[dict],
     pause_time: float,
     chat_history: list[dict] | None = None,
     visual_segments: list[dict] | None = None,
-) -> str:
+) -> dict:
     """
-    Answer a user question using transcript context (RAG-style).
+    Answer a question from the transcript and report which transcript lines the answer used.
 
-    Args:
-        question: The user's question
-        segments: List of {"text": str, "start": float, "end": float}
-        pause_time: The time (in seconds) where the user paused
-        chat_history: Optional list of {"role": "user"|"assistant", "content": str}
-
-    Returns:
-        Answer string
+    Returns {"answer": str, "sources": [{"start","time","kind","text"}], "prompt_tokens",
+             "completion_tokens", "latency_ms", "model"}.
     """
     # Consider both spoken and on-screen visual content up to the pause point.
     watched_segments = [s for s in segments if s["start"] <= pause_time]
     watched_visuals = [v for v in (visual_segments or []) if v["start"] <= pause_time]
 
     if not watched_segments and not watched_visuals:
-        return "There's no transcript content available up to this point to answer your question."
+        return {"answer": "There's no transcript content available up to this point to answer your question.",
+                "sources": [], **_no_usage()}
 
-    # Build chronological transcript (spoken + on-screen visuals)
-    transcript_text = _build_context(segments, visual_segments, pause_time)
+    # Numbered chronological transcript (spoken + on-screen visuals)
+    transcript_text, index = _build_indexed_context(segments, visual_segments, pause_time)
     time_str = _format_timestamp(pause_time)
 
     system_prompt = (
         "You are an AI tutor helping a student understand a YouTube video. "
-        "The transcript contains spoken lines plus lines marked [VISUAL ...] that "
+        "The transcript contains spoken lines plus lines marked VISUAL that "
         "describe what is shown on screen (slides, diagrams, on-screen text). "
+        "Every line starts with a tag like [L12 03:27]; L12 is the line number. "
         "Answer the student's question based ONLY on this transcript content, using "
         "both spoken and visual information. If the answer is not clearly found, say so honestly. "
         "Write in plain, simple text like a helpful friend explaining something. "
         "Do NOT use markdown, asterisks, hashes, bullet dashes, or HTML tags. "
-        "Use short paragraphs. If listing points, write them as: 1. First point. 2. Second point."
+        "Use short paragraphs. If listing points, write them as: 1. First point. 2. Second point. "
+        "Never mention line numbers or tags inside the answer itself. "
+        "After the answer, add ONE final line in exactly this form: SOURCES: 12, 15 "
+        "listing the numbers of the transcript lines your answer is based on (at most 5, the most "
+        "relevant ones). If the answer is not in the transcript, write: SOURCES: none"
     )
 
     # Build messages
@@ -186,15 +514,27 @@ Please answer questions based on this transcript content."""
     # Add the current question
     messages.append({"role": "user", "content": question})
 
-    client = _get_client()
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=messages,
-        temperature=0.4,
-        max_tokens=1024,
-    )
+    res = _complete(messages, temperature=0.4, max_tokens=1024)
+    answer, sources = _split_answer_and_sources(res["text"], index)
+    return {
+        "answer": answer or res["text"].strip(),
+        "sources": sources,
+        "prompt_tokens": res["prompt_tokens"],
+        "completion_tokens": res["completion_tokens"],
+        "latency_ms": res["latency_ms"],
+        "model": res["model"],
+    }
 
-    return response.choices[0].message.content
+
+def chat_with_context(
+    question: str,
+    segments: list[dict],
+    pause_time: float,
+    chat_history: list[dict] | None = None,
+    visual_segments: list[dict] | None = None,
+) -> str:
+    """Answer text only (see chat_with_sources for the version that also returns sources)."""
+    return chat_with_sources(question, segments, pause_time, chat_history, visual_segments)["answer"]
 
 
 def generate_study_notes(

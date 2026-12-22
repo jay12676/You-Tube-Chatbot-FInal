@@ -4,7 +4,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "frontend"))
 
-from view_helpers import clock, moments_up_to, transcript_blocks, transcript_html, transcript_text
+from view_helpers import (clock, moments_up_to, transcript_blocks, transcript_html, transcript_text,
+                          saved_ago, sources_html, fact_check_note, prefer_ipv4)
 
 VIS = [{"start": 10, "label": "a", "description": "x"},
        {"start": 100, "label": "b", "description": "y"},
@@ -49,3 +50,44 @@ def test_text_download_has_timestamps_and_hindi():
     out = transcript_text([(0, "नमस्ते"), (65, "दूसरा")])
     assert out == "[0:00] नमस्ते\n\n[1:05] दूसरा\n"
     assert clock(3725) == "1:02:05"
+
+
+def test_saved_ago_wording():
+    assert saved_ago(1000, now=1010) == "just now"
+    assert saved_ago(1000, now=1000 + 300) == "5 minutes ago"
+    assert saved_ago(1000, now=1000 + 3600) == "1 hour ago"
+    assert saved_ago(1000, now=1000 + 2 * 86400 + 5) == "2 days ago"
+    assert saved_ago(None) == "earlier"
+
+
+def test_sources_html_is_escaped_clickable_and_marks_visuals():
+    html = sources_html([
+        {"start": 207.0, "time": "03:27", "kind": "spoken", "text": "30 <b>outlets</b> | नमस्ते"},
+        {"start": 15.0, "time": "00:15", "kind": "visual", "text": "text: Outlets: 30"},
+    ])
+    assert "<b>outlets</b>" not in html and "&lt;b&gt;outlets&lt;/b&gt;" in html and "नमस्ते" in html
+    assert "data-t='207.00'" in html and "data-t='15.00'" in html
+    assert "yt_seek" in html and "🖼" in html
+
+
+def test_fact_check_note_for_each_status():
+    assert fact_check_note(None) is None
+    lvl, msg = fact_check_note({"status": "clean", "checked": 5, "removed": []})
+    assert lvl == "success" and "5 claims" in msg
+    lvl, msg = fact_check_note({"status": "revised", "checked": 6, "removed": [{"claim": "a"}], "kept": []})
+    assert lvl == "success" and "1 unsupported statement removed" in msg
+    lvl, msg = fact_check_note({"status": "revised", "checked": 6, "removed": [{}, {}], "kept": [{}]})
+    assert lvl == "warning" and "2 unsupported statements removed" in msg and "1 more" in msg
+    lvl, msg = fact_check_note({"status": "flagged", "checked": 6, "removed": [], "kept": [{}, {}]})
+    assert lvl == "warning" and "2 statements" in msg
+    lvl, msg = fact_check_note({"status": "skipped", "reason": "RateLimitError"})
+    assert lvl == "info" and "RateLimitError" in msg
+
+
+def test_prefer_ipv4_only_rewrites_localhost():
+    assert prefer_ipv4("http://localhost:8011") == "http://127.0.0.1:8011"
+    assert prefer_ipv4("http://LOCALHOST:8011/api") == "http://127.0.0.1:8011/api"
+    assert prefer_ipv4("http://localhost") == "http://127.0.0.1"
+    assert prefer_ipv4("http://127.0.0.1:8011") == "http://127.0.0.1:8011"
+    assert prefer_ipv4("https://my-backend.example.com") == "https://my-backend.example.com"
+    assert prefer_ipv4("http://localhost.example.com:8011") == "http://localhost.example.com:8011"

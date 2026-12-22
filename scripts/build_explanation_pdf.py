@@ -196,6 +196,17 @@ def build():
         "Exports a downloadable PDF STUDY PACK: screenshots of the on-screen slides paired with "
         "notes that teach the concept.",
     ])
+    body(pdf, "On top of those four, a trust-and-memory layer:")
+    bullets(pdf, [
+        "SOURCES: every chat answer lists the transcript moments it came from; clicking a time "
+        "jumps the video there, so you can check the answer yourself.",
+        "FACT-CHECK: a second AI pass removes summary statements the video does not support, and "
+        "shows you what it removed.",
+        "SAVED COPIES: a video is saved the first time; the same link loads instantly afterwards "
+        "with no AI quota spent.",
+        "AUDIT TRAIL: a page that logs every question, summary and video load — with answer "
+        "speed, token use and an estimated cost.",
+    ])
     h2(pdf, "Why is it different from YouTube's own AI?")
     body(pdf, "YouTube now has AI summaries and a chat tool, so we deliberately built things YouTube "
               "does NOT do:")
@@ -229,7 +240,7 @@ def build():
     x = cx - W / 2
     box(pdf, x, top, W, 12, "Browser (you)", "paste a URL, watch, pause, ask, download", (236, 233, 254))
     arrow(pdf, cx, top + 12, top + 18)
-    box(pdf, x, top + 18, W, 13, "Streamlit Frontend", "the UI  •  port 8501", (236, 233, 254))
+    box(pdf, x, top + 18, W, 13, "Streamlit Frontend", "the UI  •  port 8502", (236, 233, 254))
     pdf.set_xy(x + W + 3, top + 22)
     pdf.set_font("Deja", "", 7.5); pdf.set_text_color(*GREY)
     pdf.cell(40, 4, "HTTP + JSON")
@@ -255,7 +266,8 @@ def build():
     pdf.set_text_color(*DARK)
     body(pdf, "Data only flows one way at a time: the browser asks the frontend, the frontend asks the "
               "backend over HTTP+JSON, and the backend fans out to whichever services it needs, then "
-              "returns JSON back up.")
+              "returns JSON back up. The backend also keeps a small SQLite database file "
+              "(data/app.db) for saved transcripts and the audit trail.")
     h2(pdf, "The 'services' pattern")
     body(pdf, "Inside the backend, the real work is split into focused SERVICE files under "
               "backend/services/. Each service does ONE job and knows nothing about the web layer. "
@@ -276,6 +288,7 @@ def build():
         ("fpdf2", "Builds the PDF study pack in pure Python."),
         ("uharfbuzz", "Text shaping: joins Hindi/Devanagari letters and vowel signs correctly in the PDF."),
         ("ffmpeg", "Splits audio into chunks (Deepgram) and grabs frame screenshots (notes)."),
+        ("SQLite (sqlite3)", "A database in a single file, built into Python. Stores saved transcripts and the audit trail — no server to install."),
         ("pytest", "Runs the automated tests."),
     ]
     for name, desc in pairs:
@@ -300,10 +313,14 @@ def build():
          "    deepgram_service.py   Speech-to-text fallback (parallel chunks)\n"
          "    youtube_service.py    yt-dlp: metadata, audio/video download, playlist\n"
          "    vision_service.py     Gemini: on-screen visual moments\n"
-         "    groq_service.py       summary + chat + study-notes generation\n"
+         "    groq_service.py       summary + fact-check, chat + sources, notes\n"
          "    notes_service.py      ffmpeg frames + PDF study-pack builder\n"
+         "    storage.py            SQLite: saved transcripts + audit trail\n"
          "frontend/\n"
          "  app.py                  Streamlit UI (player, timeline, chat, export)\n"
+         "  view_helpers.py         small pure helpers (HTML, text), unit-tested\n"
+         "  pages/Audit_Trail.py    audit trail & saved-videos page\n"
+         "data/app.db               the database (created on first run, gitignored)\n"
          "assets/fonts/DejaVuSans.ttf   Unicode font bundled for PDFs (Latin etc.)\n"
          "assets/fonts/NotoSansDevanagari-*   Hindi fallback font + its OFL license\n"
          "downloads/                Temp audio/video (auto-deleted)\n"
@@ -317,6 +334,11 @@ def build():
         "GROQ_MODEL, GEMINI_VISION_MODEL, DEEPGRAM_MODEL — optional model overrides "
         "(default Groq model: openai/gpt-oss-120b).",
         "YTDLP_COOKIES_B64, YTDLP_PROXY — optional; help yt-dlp on servers YouTube treats as bots.",
+        "APP_DB_PATH, CACHE_TTL_DAYS (30), AUDIT_RETENTION_DAYS (90) — optional; where the "
+        "database lives, how long saved copies are reused, how long history is kept.",
+        "FACT_CHECK_EFFORT (low) — optional; how hard the model thinks during the fact-check.",
+        "GROQ_PRICE_IN_PER_M / GROQ_PRICE_OUT_PER_M — optional; prices used only for the "
+        "audit page's cost estimate.",
     ])
     body(pdf, "Why .env? So secrets stay out of the code and out of GitHub. .gitignore excludes it. "
               "A model name pinned in .env overrides the code default, so when a provider retires a "
@@ -341,9 +363,13 @@ def build():
               "    description: str")
     h2(pdf, "The routes (endpoints)")
     bullets(pdf, [
-        "/api/transcribe    — load a video: transcript + visual moments",
-        "/api/summarize     — AI summary up to the pause point",
-        "/api/chat          — answer a question (RAG)",
+        "/api/transcribe    — load a video: transcript + visual moments (from the saved copy "
+        "when there is one; refresh=true forces a fresh run)",
+        "/api/summarize     — AI summary up to the pause point, fact-checked by default",
+        "/api/chat          — answer a question (RAG) plus the sources it used",
+        "/api/audit, /api/audit/stats — the logged events and their totals; DELETE /api/audit "
+        "clears the history",
+        "/api/cache, DELETE /api/cache/{video_id} — list or delete saved videos",
         "/api/export_notes  — build & return the PDF study pack",
         "/api/playlist      — list all videos in a playlist",
         "/api/set_pause, /api/get_pause — remember where you paused (stored per browser "
@@ -352,6 +378,9 @@ def build():
     ])
     body(pdf, "A route reads the validated request, calls the right service(s), wraps the result, and "
               "handles errors via HTTPException. The intelligence lives in the services.")
+    body(pdf, "Every route also writes an audit event. Storage calls are wrapped so that a broken or "
+              "locked database is logged and ignored — the database can never break transcribe, "
+              "summary or chat. On start-up, a lifespan hook deletes audit history older than 90 days.")
 
     # ---------------- Phase 6 ----------------
     pdf.add_page()
@@ -410,6 +439,19 @@ def build():
               "generate_study_notes builds 'units' (one per visual moment, or transcript chunks if "
               "none), attaches the narration spoken during each, and asks Groq (JSON mode) to enrich "
               "each unit BY INDEX with a teaching note.")
+    body(pdf, "CHAT SOURCES: for chat, every context line is numbered, e.g. '[L12 03:27] ...'. The model "
+              "must end its answer with 'SOURCES: 12, 15'. Code then splits that marker off, looks the "
+              "numbers up, and returns each source's real time and text (max 5). The parser is "
+              "deliberately forgiving: real answers put the marker inline at the end of a sentence or in "
+              "bold, so it searches from the end and only accepts a tail that is nothing but numbers.")
+    body(pdf, "FACT-CHECK: after the summary is written, a second call gets the same context and the "
+              "summary, and returns JSON listing the EXACT QUOTES of statements the context does not "
+              "support. The model never rewrites the summary — plain code deletes those quotes (a "
+              "whole bullet if the quote is most of it, otherwise just the phrase). Matching ignores "
+              "case, markdown marks and curly quotes/dashes. Result statuses: clean, revised, flagged "
+              "(problems found but not locatable — summary kept as is) or skipped (any error — the "
+              "summary is never lost). It uses low reasoning effort and retries once if Groq returns "
+              "invalid JSON.")
     h2(pdf, "6.6  notes_service.py")
     body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual timestamp. "
               "build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
@@ -430,6 +472,20 @@ def build():
               "feeds both the Groq notes and the screenshots, so every section has exactly its own "
               "frame, and the Groq request stays inside the free-tier token limit however long the "
               "video is.")
+    h2(pdf, "6.7  storage.py (SQLite)")
+    body(pdf, "Two tables. 'videos' holds one saved copy per video id: title, duration, thumbnail, "
+              "language, the transcript (segments + words) and the visual moments, plus when it was "
+              "saved and when visuals were last attempted. 'events' is the audit trail: kind "
+              "(transcribe, cache_hit, summary, chat), session id, video, question, answer, sources, "
+              "model, latency, token counts and an estimated cost.")
+    bullets(pdf, [
+        "A new connection per call (safe with FastAPI's threads); the schema is created on first use.",
+        "get_video ignores copies older than CACHE_TTL_DAYS (30).",
+        "If a saved copy has NO visuals (e.g. Gemini quota was out), Gemini is retried — but at most "
+        "once an hour, so a quota-less key isn't hammered on every load.",
+        "Search uses SQL LIKE with % and _ escaped, so typing '50%' searches for '50%'.",
+        "The database holds people's questions, so data/ is gitignored and history auto-expires.",
+    ])
 
     # ---------------- Phase 7 ----------------
     pdf.add_page()
@@ -462,8 +518,9 @@ def build():
         "Gemini returned nothing, a note says so instead of silently hiding the panel. It is "
         "SPOILER-SAFE: it only lists moments up to the pause point (a checkbox reveals the rest; "
         "videos with no speech start with everything shown). It lives in its own fragment that "
-        "re-reads the pause point every 3 seconds, so it follows the player without rerunning "
-        "the page or touching the video.",
+        "re-reads the pause point every 5 seconds, so it follows the player without rerunning "
+        "the page or touching the video. A small CSS rule keeps the self-refreshing panels at full "
+        "opacity while Streamlit refreshes them (otherwise they flickered faded).",
         "Full Transcript panel: timestamped 30-second paragraphs (tiny caption pieces merged so it "
         "reads as sentences) in a scroll box, read-only, with a Download .txt button. It follows "
         "the same pause-point rule as the timeline. The pure logic lives in frontend/view_helpers.py "
@@ -471,6 +528,20 @@ def build():
         "Summary + chat live in an st.fragment so only that part re-runs. NOTE: a bare st.rerun() "
         "defaults to scope='app' and re-runs the WHOLE page; the chat uses "
         "st.rerun(scope='fragment') (with a safe fallback) so the player isn't touched.",
+        "Chat draws your question and a 'thinking' bubble BEFORE the slow backend call, so the "
+        "question never disappears while the answer is being written.",
+        "Under each answer, a small sources box (its own st.iframe) lists '▶ 03:37' buttons. A click "
+        "posts a 'yt_seek' message to the sibling frames; the player's script listens for it and "
+        "calls player.seekTo(time). A picture icon marks a source that came from the screen, not speech.",
+        "Under the summary: a fact-check checkbox (on by default), a one-line result such as "
+        "'Fact-checked: 17 claims checked, 2 unsupported statements removed', and an expander "
+        "listing what was removed (and anything flagged but kept).",
+        "When a video comes from its saved copy, a note says '⚡ Loaded from your saved copy (saved "
+        "X ago)' next to a 'Re-transcribe' button that forces a fresh run.",
+        "A link under the header opens pages/Audit_Trail.py: totals, average answer time, "
+        "estimated cost, charts per day, search/type/video filters, a table with CSV download, "
+        "one-event detail (sources + fact-check), a 'delete history' button behind a confirm box, "
+        "and a Saved videos tab with delete buttons.",
         "The AI summary is rendered with native st.markdown (bold, nested bullets) and never as raw "
         "HTML, so model output can't inject markup. The video title is HTML-escaped too.",
         "If a playlist video fails to load, the error stays visible with a 'Skip → next in "
@@ -487,15 +558,19 @@ def build():
     h2(pdf, "Flow A — Transcribe")
     bullets(pdf, [
         "Frontend POSTs the URL to /api/transcribe.",
-        "Backend reads metadata, then runs IN PARALLEL: (a) transcript (captions or Deepgram), "
-        "(b) Gemini visual analysis.",
-        "Merges into one response: segments + words + visual_segments.",
+        "Backend looks up the video id in the database. A fresh saved copy is returned straight "
+        "away (logged as cache_hit) — the steps below are skipped.",
+        "Otherwise it reads metadata, then runs IN PARALLEL: (a) transcript (captions or "
+        "Deepgram), (b) Gemini visual analysis.",
+        "Merges into one response: segments + words + visual_segments, saves it, logs 'transcribe'.",
         "Frontend renders player, live transcript, and Visual Timeline.",
     ])
     h2(pdf, "Flow B — Summary  /  Flow C — Chat")
     body(pdf, "On pause/question, the frontend sends segments + visuals (+ pause/history). "
               "groq_service builds the chronological spoken+visual context and asks Groq. Chat is "
-              "grounded ONLY in that context (RAG).")
+              "grounded ONLY in that context (RAG). The summary then goes through the fact-check; the "
+              "chat answer comes back with its sources. Both are logged to the audit trail with "
+              "timing and token counts.")
     h2(pdf, "Flow D — Export Study Notes (PDF)")
     bullets(pdf, [
         "Pick scope, click Generate. 'Up to pause point' uses the live backend pause time.",
@@ -549,6 +624,17 @@ def build():
               "the event loop with asyncio.to_thread so they truly overlap.")
     body(pdf, "Net effect: the user waits for the single slowest stage of each operation, not the "
               "sum of every stage.")
+    h2(pdf, "5) Saved copies (cache)")
+    body(pdf, "The fastest call is the one you don't make. A repeat video is read from SQLite: on the "
+              "test Hindi video a fresh load took ~15 s, the saved copy ~16 ms at the backend and "
+              "about half a second end to end in the browser — with no YouTube, Deepgram, Gemini or "
+              "Groq calls.")
+    h2(pdf, "6) The hidden 2-second 'localhost' tax")
+    body(pdf, "Timing the saved copy showed ~2.1 s through http://localhost but 16 ms through "
+              "http://127.0.0.1. On Windows, 'localhost' is tried as IPv6 first; the backend listens "
+              "on IPv4, so every request waited for that attempt to fail. The frontend now rewrites "
+              "localhost to 127.0.0.1 (prefer_ipv4), which speeds up EVERY call — pause updates, "
+              "summary and chat included.")
 
     # ---------------- Phase 11 (Testing) ----------------
     pdf.add_page()
@@ -568,10 +654,20 @@ def build():
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
         "Gemini 503 retry (and no retry on quota), JS-runtime detection, Deepgram temp cleanup.",
         "test_view_helpers.py — spoiler limits for the timeline and transcript, paragraph merging, "
-        "HTML escaping, timestamped .txt output.",
+        "HTML escaping, timestamped .txt output, the sources box, fact-check notes, 'saved X ago', "
+        "and the localhost→127.0.0.1 rewrite.",
+        "test_storage.py — save/load, expiry, upsert, search escaping, stats, purge.",
+        "test_groq_sources_factcheck.py — the SOURCES marker in every format seen from the real "
+        "model (own line, inline, bold), and the fact-check: removal, partial removal, flagged, "
+        "retry on bad JSON, never raising.",
+        "test_cache_audit_api.py — cache hit, refresh, expiry, the 1-hour visual retry, a broken "
+        "database not breaking transcribe, and the audit/cache endpoints.",
     ])
-    body(pdf, "64 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network behaviour (YouTube, Gemini, Groq) is "
-              "checked by hand against a running backend.")
+    body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
+              "never touch the real data/app.db.")
+    body(pdf, "99 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
+              "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
+              "new features were also driven end to end in headless Chrome (19 of 19 checks passed).")
 
     # ---------------- Phase 12 (Run) ----------------
     pdf.add_page()
@@ -618,6 +714,10 @@ def build():
         ("Async / to_thread", "Running slow waiting tasks together / off the main thread, without freezing."),
         ("Graceful degradation", "When an optional feature fails, the app keeps working with less."),
         ("Session state", "Streamlit's memory that survives the script re-running on each click."),
+        ("Cache", "A saved copy of a slow result, reused so the slow work isn't repeated."),
+        ("SQLite", "A complete database stored in one file; Python can use it with no extra install."),
+        ("Audit trail", "A log of who asked what, when, and what came back — for review and cost tracking."),
+        ("Fact-check", "A second AI pass that checks the summary against the transcript and removes unsupported claims."),
     ]
     for term, desc in gloss:
         pdf.set_font("Deja", "B", 10.3); pdf.set_text_color(*DARK)
@@ -756,7 +856,7 @@ def build():
        "while paused at 2:40). Fix: both now show only what is up to the pause point, with an "
        "opt-in checkbox for the rest; the transcript becomes read-only 30-second timestamped "
        "paragraphs with a .txt download. Because the page only learns of a new pause when it "
-       "reruns, each panel is an st.fragment(run_every=3s) that re-reads the pause point — the "
+       "reruns, each panel is an st.fragment(run_every=3s, later 5s) that re-reads the pause point — the "
        "video iframe sits outside it and isn't touched. Verified headlessly (no pause: nothing "
        "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). Not "
        "verified: how the 3-second refresh feels in a real browser.")
@@ -778,8 +878,14 @@ def build():
        "timestamps can be a second or two off, so a note may describe a neighbouring frame. "
        "(3) The no-caption path (audio + Deepgram) was not exercised end to end locally. "
        "(4) I verified the player swap to st.iframe headlessly (same sandboxed srcdoc iframe), but "
-       "play/pause/seek in a real browser is for the user to confirm. Fixed since the last "
-       "version of this list: music tags and the deprecated components.html (see next answer).")
+       "play/pause/seek in a real browser is for the user to confirm. (5) The fact-check is a "
+       "second opinion, not a guarantee: it catches some unsupported statements but not all, and "
+       "results vary between runs. (6) Clicking a source was verified to CALL player.seekTo with "
+       "the right time; headless Chrome can't play video, so watching it move is for a real "
+       "browser. (7) The audit/cache DELETE endpoints have no login — fine on a backend bound to "
+       "this computer, not if it were put online. (8) The cost on the audit page is an estimate "
+       "from list prices. Fixed since an earlier version of this list: music tags and the "
+       "deprecated components.html (see next answer).")
     qa(pdf, "What small polish items did you fix at the end?",
        "Three. (1) Captions contain non-speech tags like [♪♪♪], [Music] or the Hindi-language equivalent that "
        "cluttered the transcript and the LLM context; a small clean_caption_text strips bracketed "
@@ -847,7 +953,58 @@ def build():
     qa(pdf, "How do you keep the chatbot from hallucinating?",
        "It's RAG: the system prompt instructs the model to answer ONLY from the provided transcript "
        "+ visual context, and to say so honestly if the answer isn't there. The context is also "
-       "scoped up to the pause point, which doubles as a no-spoiler feature.")
+       "scoped up to the pause point, which doubles as a no-spoiler feature. On top of that, each "
+       "answer now shows its SOURCES, so the user can click and check it against the video.")
+
+    pdf.add_page()
+    h2(pdf, "F. UI polish, trust & memory features")
+    qa(pdf, "Your typed chat question disappeared until the answer arrived. Why?",
+       "The question was only added to the chat history after the backend replied, and Streamlit "
+       "draws nothing new until the script reaches that point — so for the 3–15 s of the Groq call "
+       "the user saw their question vanish. Fix: draw the question and a 'thinking' bubble FIRST, "
+       "then make the call, then save both question and answer without redrawing in between.")
+    qa(pdf, "The transcript and timeline panels kept flickering faded. Why?",
+       "Each is a fragment that reruns on a timer. While a fragment reruns, Streamlit marks its "
+       "content as 'stale' and fades it — and with a slow backend reply it spent much of its time "
+       "faded. Fix: a CSS rule keeps those two panels at full opacity, and the timer went from 3 s "
+       "to 5 s. Measured in headless Chrome with a deliberately slow backend: before, 327 of 369 "
+       "samples were faded; after, 0.")
+    qa(pdf, "Why cache transcripts, and what are the traps?",
+       "Pasting the same link redid all the work — downloads, Gemini quota, Groq tokens — and "
+       "took 10–15 s. Now the first result is saved in SQLite by video id and reused for 30 days. "
+       "Traps handled: (1) if Gemini failed the first time, a saved copy would have NO visuals "
+       "forever — so it retries, but at most once an hour; (2) a stale or wrong copy — so there is "
+       "a Re-transcribe button and an expiry; (3) the database failing — every storage call is "
+       "wrapped, so the app works (uncached) even if the file is broken; (4) privacy — the file "
+       "holds users' questions, so it is gitignored and history expires after 90 days.")
+    qa(pdf, "How do the chat sources work, and what went wrong at first?",
+       "Context lines are numbered ([L12 03:27]); the model ends with 'SOURCES: 12, 15', which code "
+       "turns into real times and text. My first parser only accepted the marker on its own last "
+       "line. With the real model, 4 of 5 answers wrote it inline ('...in Gohana. SOURCES: 70, 72') "
+       "— so the marker leaked into the answer AND the sources were lost. Unit tests with my "
+       "idealised format all passed; only testing against the real model showed it. Fix: search "
+       "from the end, accept inline or bold markers, but only when the rest of the line is nothing "
+       "but numbers — so a sentence like 'Sources: industry reports say...' is left alone.")
+    qa(pdf, "Why doesn't the fact-check just ask the model to rewrite the summary correctly?",
+       "I tried that first. Two problems: the rewrite could silently drop or change GOOD content "
+       "(one run came back much shorter, which I couldn't trust), and asking a reasoning model for "
+       "a long JSON rewrite sometimes ran out of tokens before writing anything (Groq 400 "
+       "json_validate_failed, empty output). The final design asks only for exact QUOTES of "
+       "unsupported statements and lets plain code delete them — the model can point at problems "
+       "but can't rewrite anything. Low reasoning effort plus one retry made it reliable at ~4 s "
+       "(v1 took ~31 s). Honest limit: it catches some, not all — on one summary it removed "
+       "'Recognized a gap: no pizza outlet in their hometown' but missed 'crowded market'.")
+    qa(pdf, "Summaries were sometimes cut off mid-sentence. Why?",
+       "gpt-oss-120b is a reasoning model: its hidden 'thinking' tokens count against max_tokens. "
+       "At 1024 the thinking plus the summary didn't fit, so one ended at '- **Pitch'. Raising the "
+       "summary limit to 2048 fixed it (the next summary used 959 tokens and ended properly).")
+    qa(pdf, "How did you test features that need a real browser?",
+       "Headless Chrome driven over its DevTools protocol from a Python script: load the page, "
+       "type a URL, press buttons, read the DOM, take screenshots. Two workarounds: headless can't "
+       "play YouTube, so I sent the exact pause request the player would send; and to verify the "
+       "source click I wrapped player.seekTo to record its calls (clicked 158, 217.27, 219.11 → "
+       "seekTo received the same). 19 of 19 checks passed. I also looked at the screenshots, "
+       "because passing checks don't prove the page looks right.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",
@@ -858,8 +1015,10 @@ def build():
        "'Up to pause point' ignoring the pause (fixed by reading the live backend pause time); (6) "
        "the silent text-only PDF — an outdated yt-dlp solver giving 403 on every download, hidden "
        "by best-effort error handling; (7) a retired Groq model pinned in .env; (8) one private "
-       "playlist entry breaking the whole playlist; and (9) PDF headings stranded from their "
-       "screenshots — found only by rendering and viewing the pages. Almost all were "
+       "playlist entry breaking the whole playlist; (9) PDF headings stranded from their "
+       "screenshots — found only by rendering and viewing the pages; and (10) the chat SOURCES "
+       "marker leaking into answers — invisible to unit tests, found only with the real model. "
+       "Almost all were "
        "'it runs but produces subtly wrong output' bugs — the hardest kind. The common cure: "
        "reproduce against the real service, read the verbose logs, test one hypothesis at a time, "
        "and don't trust a fix until it's verified end to end.")

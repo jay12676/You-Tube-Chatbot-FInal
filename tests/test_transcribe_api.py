@@ -27,8 +27,10 @@ def test_transcribe_includes_visual_segments(monkeypatch):
 
 
 def test_summarize_accepts_visual_segments(monkeypatch):
-    monkeypatch.setattr(main, "summarize_transcript",
-                        lambda segments, pause_time, visual_segments=None: "SUMMARY")
+    monkeypatch.setattr(main, "summarize_with_check",
+                        lambda segments, pause_time, visual_segments=None, fact_check=True:
+                        {"summary": "SUMMARY", "fact_check": None, "empty": False,
+                         "prompt_tokens": 10, "completion_tokens": 5, "latency_ms": 7, "model": "m"})
     r = client.post("/api/summarize", json={
         "segments": [{"text": "a", "start": 0.0, "end": 1.0}],
         "pause_time": 5.0,
@@ -39,8 +41,9 @@ def test_summarize_accepts_visual_segments(monkeypatch):
 
 
 def test_chat_accepts_visual_segments(monkeypatch):
-    monkeypatch.setattr(main, "chat_with_context",
-                        lambda **kwargs: "ANSWER")
+    monkeypatch.setattr(main, "chat_with_sources", lambda **kwargs: {
+        "answer": "ANSWER", "sources": [{"start": 1.0, "time": "00:01", "kind": "spoken", "text": "a"}],
+        "prompt_tokens": 10, "completion_tokens": 5, "latency_ms": 7, "model": "m"})
     r = client.post("/api/chat", json={
         "question": "what?",
         "segments": [{"text": "a", "start": 0.0, "end": 1.0}],
@@ -50,3 +53,4 @@ def test_chat_accepts_visual_segments(monkeypatch):
     })
     assert r.status_code == 200
     assert r.json()["answer"] == "ANSWER"
+    assert r.json()["sources"][0]["time"] == "00:01"

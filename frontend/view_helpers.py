@@ -78,3 +78,90 @@ def transcript_html(blocks: list[tuple[float, str]]) -> str:
 def transcript_text(blocks: list[tuple[float, str]]) -> str:
     """Plain-text version for the download button (one timestamped paragraph each)."""
     return "\n\n".join(f"[{clock(start)}] {text}" for start, text in blocks) + ("\n" if blocks else "")
+
+
+# ── saved-copy badge, clickable sources, fact-check note ─────────────────────
+
+def saved_ago(saved_at: float | None, now: float | None = None) -> str:
+    """'just now', '5 minutes ago', '3 hours ago', '2 days ago' for the saved-copy badge."""
+    import time as _time
+    if not saved_at:
+        return "earlier"
+    secs = max(0, int((now if now is not None else _time.time()) - float(saved_at)))
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if secs >= size:
+            n = secs // size
+            return f"{n} {unit}{'s' if n != 1 else ''} ago"
+    return "just now"
+
+
+def sources_html(sources: list[dict]) -> str:
+    """Small clickable list of the transcript lines an answer used.
+
+    Rendered in its own iframe. Clicking a time chip posts a ``yt_seek`` message to
+    every frame on the page; only the video player listens and jumps to that moment.
+    """
+    rows = "".join(
+        "<div class='row'>"
+        f"<button class='t' data-t='{float(s.get('start', 0)):.2f}' title='Jump the video here'>"
+        f"▶ {html_escape(str(s.get('time', clock(s.get('start', 0)))))}</button>"
+        f"<span class='x{' v' if s.get('kind') == 'visual' else ''}'>"
+        f"{'🖼 ' if s.get('kind') == 'visual' else ''}{html_escape(str(s.get('text', '')))}</span>"
+        "</div>"
+        for s in sources
+    )
+    return (
+        "<style>"
+        "body{margin:0;font-family:'Source Sans Pro',system-ui,sans-serif;color:#cbd5e1}"
+        ".h{font-size:12px;color:#94a3b8;margin:2px 0 4px}"
+        ".row{display:flex;gap:10px;align-items:baseline;padding:3px 0}"
+        ".t{flex:0 0 auto;cursor:pointer;border:1px solid #4c1d95;background:#1e1b4b;color:#c4b5fd;"
+        "border-radius:6px;padding:1px 8px;font:600 12px monospace}"
+        ".t:hover{background:#4c1d95;color:#fff}"
+        ".x{font-size:13px;line-height:1.45;color:#cbd5e1}.v{color:#7dd3fc}"
+        "</style>"
+        "<div class='h'>📎 Sources — click a time to jump the video there</div>"
+        f"{rows}"
+        "<script>document.querySelectorAll('.t').forEach(function(b){b.onclick=function(){"
+        "var m={type:'yt_seek',time:parseFloat(b.dataset.t)};var f=window.parent.frames;"
+        "for(var i=0;i<f.length;i++){try{f[i].postMessage(m,'*')}catch(e){}}}});</script>"
+    )
+
+
+def fact_check_note(fc: dict | None) -> tuple[str, str] | None:
+    """(level, message) describing a fact-check result for the summary card, or None."""
+    if not fc:
+        return None
+    status, checked = fc.get("status"), int(fc.get("checked") or 0)
+    removed, kept = len(fc.get("removed") or []), len(fc.get("kept") or [])
+
+    def plural(n: int) -> str:
+        return "" if n == 1 else "s"
+
+    if status == "clean":
+        return "success", f"✅ Fact-checked against the transcript: {checked} claims checked, all supported."
+    if status == "revised":
+        msg = (f"✅ Fact-checked: {checked} claims checked, {removed} unsupported "
+               f"statement{plural(removed)} removed from the summary.")
+        if kept:
+            msg += f" {kept} more could not be removed automatically — see below."
+        return ("warning" if kept else "success"), msg
+    if status == "flagged":
+        return "warning", (f"⚠️ Fact-check found {kept} statement{plural(kept)} the video does not clearly "
+                           "support, but could not remove them automatically — see below.")
+    return "info", "ℹ️ Fact-check was skipped" + (f" ({fc['reason']})." if fc.get("reason") else ".")
+
+
+def prefer_ipv4(url: str) -> str:
+    """Use 127.0.0.1 instead of 'localhost' for the backend address.
+
+    On Windows, 'localhost' resolves to IPv6 (::1) first, and when nothing listens
+    there every single request waits ~2 seconds before falling back to IPv4.
+    Any other host (a real server name, an IP) is left untouched.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() != "localhost":
+        return url
+    netloc = "127.0.0.1" + (f":{parts.port}" if parts.port else "")
+    return urlunsplit(parts._replace(netloc=netloc))

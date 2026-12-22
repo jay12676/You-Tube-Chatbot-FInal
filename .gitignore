@@ -16,3 +16,6 @@ frontend_log.txt
 # Local-only explanation/walkthrough PDF (kept out of the repo)
 explanation of you tube chatbot.pdf
 *.pdf
+
+# Local cache + audit-trail database (contains people's questions) — never commit
+data/

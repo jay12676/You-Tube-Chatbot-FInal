@@ -14,7 +14,10 @@ from html import escape as html_escape
 from dotenv import load_dotenv
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # find view_helpers however it's launched
-from view_helpers import clock, moments_up_to, transcript_blocks, transcript_html, transcript_text
+from view_helpers import (
+    clock, moments_up_to, transcript_blocks, transcript_html, transcript_text,
+    saved_ago, sources_html, fact_check_note, prefer_ipv4,
+)
 
 # Load .env from the frontend/ directory (same folder as this file)
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -27,7 +30,9 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8011")
+# 127.0.0.1, not "localhost": on Windows "localhost" tries IPv6 first and every request
+# then stalls ~2 seconds before falling back (see view_helpers.prefer_ipv4).
+BACKEND_URL = prefer_ipv4(os.getenv("BACKEND_URL", "http://localhost:8011"))
 
 # ---------- Custom CSS ----------
 st.markdown("""
@@ -950,6 +955,14 @@ def build_player_html(video_id: str, segments: list, title: str, words: list = N
                 }}
             }}
 
+            // The "Sources" links under chat answers ask the player to jump to a moment.
+            window.addEventListener('message', function(e) {{
+                var d = e.data;
+                if (d && d.type === 'yt_seek' && typeof d.time === 'number' && player && player.seekTo) {{
+                    player.seekTo(d.time, true);
+                }}
+            }});
+
             function buildRowElements() {{
                 var container = document.getElementById('transcriptContainer');
                 if (rows.length === 0) {{
@@ -1140,6 +1153,16 @@ if "visual_segments" not in st.session_state:
     st.session_state.visual_segments = []
 if "notes_pdf" not in st.session_state:
     st.session_state.notes_pdf = None
+if "from_cache" not in st.session_state:
+    st.session_state.from_cache = False       # this video was loaded from the saved copy
+if "cached_at" not in st.session_state:
+    st.session_state.cached_at = None
+if "retranscribe" not in st.session_state:
+    st.session_state.retranscribe = False     # the "Re-transcribe" button was pressed
+if "force_refresh" not in st.session_state:
+    st.session_state.force_refresh = False
+if "summary_check" not in st.session_state:
+    st.session_state.summary_check = None     # fact-check result for the current summary
 
 # RAG Chatbot state
 if "pause_time" not in st.session_state:
@@ -1177,6 +1200,7 @@ st.markdown("""
     <p>Paste a YouTube video or playlist URL • Real-time transcription • Pause for AI summary & ask doubts</p>
 </div>
 """, unsafe_allow_html=True)
+st.page_link("pages/Audit_Trail.py", label="📜 Audit trail & saved videos")
 
 # URL Input Section
 col_input, col_btn = st.columns([4, 1])
@@ -1238,6 +1262,12 @@ if load_clicked and url_input:
         st.session_state.playlist_title = ""
         _url_to_transcribe = url_input
 
+elif st.session_state.retranscribe and st.session_state.video_id:
+    # ── "Re-transcribe" button: ignore the saved copy and do the work again ───
+    st.session_state.retranscribe = False
+    st.session_state.force_refresh = True
+    _url_to_transcribe = f"https://www.youtube.com/watch?v={st.session_state.video_id}"
+
 elif st.session_state.pending_next:
     # ── Playlist skip / next (triggered by the Next button) ──────────────────
     st.session_state.pending_next = False
@@ -1274,11 +1304,13 @@ if _url_to_transcribe:
                 "This can take up to a minute for longer videos."
             )
 
+        _refresh = bool(st.session_state.force_refresh)
+        st.session_state.force_refresh = False
         try:
             with st.spinner(""):
                 response = requests.post(
                     f"{BACKEND_URL}/api/transcribe",
-                    json={"url": _url_to_transcribe},
+                    json={"url": _url_to_transcribe, "refresh": _refresh, "sid": get_session_id()},
                     timeout=600,
                 )
 
@@ -1293,6 +1325,8 @@ if _url_to_transcribe:
                 st.session_state.video_duration = data["duration"]
                 st.session_state.detected_language = data["detected_language"]
                 st.session_state.full_text = data["full_text"]
+                st.session_state.from_cache = bool(data.get("from_cache"))
+                st.session_state.cached_at = data.get("cached_at")
                 st.session_state.is_loading = False
                 progress_container.empty()
                 st.rerun()
@@ -1399,6 +1433,19 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
         </div>
     </div>
     """, unsafe_allow_html=True)
+
+    if st.session_state.from_cache:
+        _cc1, _cc2 = st.columns([5, 1])
+        with _cc1:
+            st.caption(
+                f"⚡ Loaded from your saved copy (saved {saved_ago(st.session_state.cached_at)}) — "
+                "instant, and no AI quota was used."
+            )
+        with _cc2:
+            if st.button("🔄 Re-transcribe", key="retranscribe_btn", use_container_width=True,
+                         help="Ignore the saved copy and transcribe this video again"):
+                st.session_state.retranscribe = True
+                st.rerun()
 
     # ── Playlist navigation bar ───────────────────────────────────────────────
     if st.session_state.is_playlist and st.session_state.playlist_videos:
@@ -1599,6 +1646,11 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             use_container_width=True,
             key="summary_btn",
         )
+        fact_check_on = st.checkbox(
+            "Fact-check the summary (removes anything the video doesn't say; a few seconds slower)",
+            value=True,
+            key="fact_check_opt",
+        )
 
     # On click, re-fetch pause time (catches pauses that happened before button render)
     if summary_clicked:
@@ -1624,13 +1676,18 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                         "segments": st.session_state.transcript_data,
                         "pause_time": float(input_pause_time),
                         "visual_segments": st.session_state.get("visual_segments", []),
+                        "fact_check": bool(fact_check_on),
+                        "sid": get_session_id(),
+                        "video_id": st.session_state.video_id,
+                        "video_title": st.session_state.video_title,
                     },
-                    timeout=60,
+                    timeout=120,
                 )
 
             if resp.status_code == 200:
                 data = resp.json()
                 st.session_state.summary = data["summary"]
+                st.session_state.summary_check = data.get("fact_check")
                 st.session_state.summary_loading = False
                 st.rerun()
             else:
@@ -1659,6 +1716,19 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             with st.container(border=True):
                 st.markdown(f"##### 📋 AI Summary — watched up to {pt_str}")
                 st.markdown(st.session_state.summary)
+                _fc = st.session_state.summary_check
+                _note = fact_check_note(_fc)
+                if _note:
+                    st.caption(_note[1])
+                    if _fc and (_fc.get("removed") or _fc.get("kept")):
+                        _n = len(_fc.get("removed") or []) + len(_fc.get("kept") or [])
+                        with st.expander(f"🔍 {_n} statement(s) the video does not support"):
+                            for _r in _fc.get("removed") or []:
+                                st.markdown(f"- ✂️ **removed:** {_r.get('claim', '')}"
+                                            + (f" — _{_r['reason']}_" if _r.get("reason") else ""))
+                            for _r in _fc.get("kept") or []:
+                                st.markdown(f"- ⚠️ **still in the summary:** {_r.get('claim', '')}"
+                                            + (f" — _{_r['reason']}_" if _r.get("reason") else ""))
                 st.caption(
                     f"📝 {segments_used} segments analyzed  ·  "
                     f"⏱️ Content: 0:00 → {pt_str}  ·  🤖 Powered by Groq"
@@ -1676,6 +1746,8 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 for msg in st.session_state.chat_history:
                     with st.chat_message(msg["role"]):
                         st.write(msg["content"])
+                        if msg.get("sources"):
+                            st.iframe(sources_html(msg["sources"]), height="content")
 
             # Input — only this fragment reruns on submit, video is untouched
             user_question = st.chat_input("Type your question here...")
@@ -1700,16 +1772,27 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                             "question": user_question,
                             "segments": st.session_state.transcript_data,
                             "pause_time": float(st.session_state.pause_time),
-                            "chat_history": st.session_state.chat_history[:-1],
+                            "chat_history": [
+                                {"role": m["role"], "content": m["content"]}
+                                for m in st.session_state.chat_history[:-1]
+                            ],
                             "visual_segments": st.session_state.get("visual_segments", []),
+                            "sid": get_session_id(),
+                            "video_id": st.session_state.video_id,
+                            "video_title": st.session_state.video_title,
                         },
                         timeout=60,
                     )
-                    answer = resp.json()["answer"] if resp.status_code == 200 else f"Error: {resp.json().get('detail','')}"
+                    if resp.status_code == 200:
+                        answer, sources = resp.json()["answer"], resp.json().get("sources", [])
+                    else:
+                        answer, sources = f"Error: {resp.json().get('detail','')}", []
                 except Exception as e:
-                    answer = f"Could not connect to backend: {str(e)}"
+                    answer, sources = f"Could not connect to backend: {str(e)}", []
 
-                st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                st.session_state.chat_history.append(
+                    {"role": "assistant", "content": answer, "sources": sources}
+                )
                 # Rerun only this fragment — video player is untouched.
                 # (A bare st.rerun() defaults to scope="app" and would re-run the
                 # whole page on every chat message.)

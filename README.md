@@ -16,6 +16,10 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 - Skip to the next playlist video any time with the **Next →** button
 - Pause the video → AI summary generated automatically
 - Ask doubts via chatbot — answers are grounded in the transcript and on-screen visuals
+- **🔎 Sources under every answer** — each chat answer lists the transcript moments it came from; click a time (▶ 03:37) to jump the video there
+- **✅ Fact-checked summaries** — a second AI pass looks for statements the video does not support and removes them, and shows you what was removed (can be switched off)
+- **⚡ Saved transcripts** — a video is saved the first time it is transcribed; pasting the same link again loads it instantly and uses no AI quota (🔄 Re-transcribe forces a fresh copy)
+- **📜 Audit trail page** — every question, summary and video load is logged: totals, answer speed, estimated AI cost, charts per day, search, filters, CSV download, and a list of saved videos you can delete
 - Resume video without losing chat history
 - Parallel processing — transcript ∥ visual analysis, and notes ∥ frame extraction — for fast turnaround
 
@@ -34,6 +38,7 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 | Visual understanding | Google Gemini (gemini-flash) |
 | PDF export | fpdf2 |
 | Frame extraction | ffmpeg |
+| Saved transcripts & audit trail | SQLite (Python standard library) |
 
 ---
 
@@ -136,12 +141,16 @@ project/
 │       ├── caption_service.py   # YouTube captions (original spoken language)
 │       ├── deepgram_service.py  # Deepgram STT fallback (parallel chunked)
 │       ├── vision_service.py    # Gemini visual analysis → timestamped on-screen moments
-│       ├── groq_service.py      # LLM summarization + RAG chat + study-notes generation
-│       └── notes_service.py     # ffmpeg frame extraction + PDF study-pack builder
+│       ├── groq_service.py      # summary + fact-check, chat with sources, study notes
+│       ├── notes_service.py     # ffmpeg frame extraction + PDF study-pack builder
+│       └── storage.py           # SQLite: saved transcripts + audit trail
 ├── frontend/
-│   └── app.py                   # Streamlit UI (player, visual timeline, export, chat)
+│   ├── app.py                   # Streamlit UI (player, visual timeline, export, chat)
+│   ├── view_helpers.py          # small HTML/text helpers used by the UI
+│   └── pages/Audit_Trail.py     # audit trail & saved-videos page
 ├── assets/
-│   └── fonts/DejaVuSans.ttf     # Unicode font bundled for multi-language PDFs
+│   └── fonts/                   # Unicode fonts bundled for multi-language PDFs
+├── data/app.db                  # created on first run (gitignored — holds users' questions)
 ├── downloads/                   # Temporary audio/video files (auto-deleted)
 ├── requirements.txt
 ├── .env                         # API keys (never commit this)
@@ -157,10 +166,16 @@ project/
 2. The backend runs two things **in parallel**: (a) the transcript — YouTube captions in the video's original language, or Deepgram on downloaded audio if there are none; (b) **Gemini visual analysis** of the video → timestamped on-screen moments
 3. The video player and live transcript appear, plus a **📺 Visual Timeline** of what's shown on screen (searchable, auto-expanded for visuals-only videos)
 4. Words appear one by one as the video plays
-5. Pause the video → click **Get AI Summary** → a summary that blends what was *said* and *shown* up to that point
-6. Ask questions in the chatbot → answers are grounded in both the transcript and the on-screen visuals
+5. Pause the video → click **Get AI Summary** → a summary that blends what was *said* and *shown* up to that point. If fact-check is on, statements the video does not support are removed and listed under the summary
+6. Ask questions in the chatbot → answers are grounded in both the transcript and the on-screen visuals, with clickable source times underneath
 7. Click **📄 Generate Study Notes PDF** (choose *whole video* or *up to pause*) → download a study pack of slide screenshots + teaching notes + key takeaways
 8. Resume the video — transcript continues, chat history is preserved
+
+**Saved copies:** the first transcription of a video is saved in `data/app.db`. Pasting the same link again (within 30 days) loads it in under a second, without calling YouTube, Deepgram, Gemini or Groq. If the visual analysis failed the first time (e.g. Gemini quota), it is retried at most once an hour. Click **🔄 Re-transcribe** to force a fresh copy.
+
+**Audit trail:** open **📜 Audit trail & saved videos** under the page header. Each video load, saved-copy load, summary and question is logged with its answer time, token counts and an estimated cost (based on Groq's list prices — an estimate, not a bill). History older than 90 days is deleted automatically.
+
+> **Limits:** the fact-check is a second opinion, not a guarantee — it catches some unsupported statements but not all, and results can vary between runs. The audit and cache `DELETE` endpoints have no authentication; that is fine while the backend runs only on your own computer, but add auth before exposing it.
 
 **Playlist:**
 1. Paste a YouTube playlist URL (or a video URL that contains `list=`) and click **Load Playlist**
@@ -175,10 +190,15 @@ project/
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/transcribe` | Load video, get transcript + word timestamps + visual segments |
+| POST | `/api/transcribe` | Load video, get transcript + word timestamps + visual segments (served from the saved copy when there is one; `refresh: true` forces a fresh run) |
 | POST | `/api/playlist` | Fetch all video metadata from a playlist URL |
-| POST | `/api/summarize` | Generate AI summary (spoken + visual) up to pause point |
-| POST | `/api/chat` | Ask a question via RAG chatbot (spoken + visual context) |
+| POST | `/api/summarize` | Generate AI summary (spoken + visual) up to pause point, fact-checked unless `fact_check: false` |
+| POST | `/api/chat` | Ask a question via RAG chatbot (spoken + visual context); returns the answer and its `sources` |
+| GET | `/api/audit` | List logged events (`q`, `kind`, `video_id`, `limit`, `offset`) |
+| GET | `/api/audit/stats` | Totals, average answer time, tokens, estimated cost, events per day |
+| DELETE | `/api/audit` | Delete the whole audit history |
+| GET | `/api/cache` | List saved videos |
+| DELETE | `/api/cache/{video_id}` | Delete one saved video |
 | POST | `/api/export_notes` | Build & download a PDF study pack (screenshots + notes) |
 | POST | `/api/set_pause` | Store current pause timestamp |
 | GET | `/api/get_pause` | Get stored pause timestamp |
@@ -197,5 +217,10 @@ project/
 | `GEMINI_VISION_MODEL` | optional | Gemini vision model (default `gemini-flash-latest`) |
 | `DEEPGRAM_MODEL` | optional | Deepgram model (default `nova-2`) |
 | `DEEPGRAM_CHUNK_DURATION_SEC` | optional | Audio chunk size for parallel STT (default `300`) |
+| `APP_DB_PATH` | optional | Where the SQLite database lives (default `data/app.db`) |
+| `CACHE_TTL_DAYS` | optional | How long a saved transcript is reused (default `30`) |
+| `AUDIT_RETENTION_DAYS` | optional | How long audit history is kept (default `90`) |
+| `FACT_CHECK_EFFORT` | optional | Reasoning effort for the summary fact-check: `low`, `medium` or `high` (default `low`) |
+| `GROQ_PRICE_IN_PER_M` / `GROQ_PRICE_OUT_PER_M` | optional | USD per million input/output tokens, used only for the cost estimate (defaults `0.15` / `0.75`) |
 
 > **Free-tier note:** Gemini's free tier allows ~20 vision requests/day **per model**. If you hit the limit, switch `GEMINI_VISION_MODEL` (e.g. `gemini-flash-lite-latest`) for a fresh quota, or the app falls back to audio-only. Groq's free tier caps tokens/minute; study-notes requests are sized to stay within it.

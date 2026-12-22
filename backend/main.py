@@ -15,6 +15,8 @@ import os
 import shutil
 import sys
 import tempfile
+import time
+from contextlib import asynccontextmanager
 
 # Fix Windows console encoding for Unicode (Hindi, emoji, etc.)
 if sys.stdout.encoding != 'utf-8':
@@ -23,21 +25,45 @@ if sys.stderr.encoding != 'utf-8':
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 from backend.services.youtube_service import (
-    extract_video_info, download_audio, download_video, extract_playlist_info,
+    extract_video_info, download_audio, download_video, extract_playlist_info, extract_video_id,
 )
 from backend.services.deepgram_service import transcribe_audio
 from backend.services.caption_service import get_youtube_captions
-from backend.services.groq_service import summarize_transcript, chat_with_context, generate_study_notes
+from backend.services.groq_service import (
+    summarize_with_check, chat_with_sources, generate_study_notes,
+)
+from backend.services import storage
 from backend.services.vision_service import analyze_video_visuals
 from backend.services.notes_service import extract_frames, build_study_notes_pdf
 
 # Load environment variables from backend/.env
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
+def _safe(fn, *args, **kwargs):
+    """Run a storage call; a database problem must never break the app itself."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        print(f"[Storage] {getattr(fn, '__name__', 'call')} failed ({type(e).__name__}: {e})")
+        return None
+
+
+def _audit(kind: str, **fields) -> None:
+    """Add a row to the audit trail (best-effort)."""
+    _safe(storage.log_event, kind, **fields)
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    _safe(storage.purge_old_events)      # drop audit rows past the retention window
+    yield
+
+
 app = FastAPI(
     title="YouTube Smart Chatbot API",
     description="Backend API for YouTube video transcription and RAG chatbot",
     version="1.0.0",
+    lifespan=_lifespan,
 )
 
 # CORS — allow Streamlit frontend
@@ -53,6 +79,11 @@ app.add_middleware(
 
 class VideoRequest(BaseModel):
     url: str
+
+
+class TranscribeRequest(VideoRequest):
+    refresh: bool = False        # True = ignore the saved copy and transcribe again
+    sid: str | None = None       # browser-session id, for the audit trail
 
 
 class TranscriptSegment(BaseModel):
@@ -84,18 +115,25 @@ class TranscriptResponse(BaseModel):
     visual_segments: list[VisualSegment] = []
     full_text: str
     detected_language: str
+    from_cache: bool = False             # True when served from the saved copy
+    cached_at: float | None = None       # when that copy was saved (unix seconds)
 
 
 class SummarizeRequest(BaseModel):
     segments: list[dict]
     pause_time: float
     visual_segments: list[dict] = []
+    fact_check: bool = True              # second AI pass that removes unsupported claims
+    sid: str | None = None               # audit-trail context
+    video_id: str | None = None
+    video_title: str | None = None
 
 
 class SummarizeResponse(BaseModel):
     summary: str
     pause_time: float
     segments_used: int
+    fact_check: dict | None = None       # {status, checked, removed[], reason}
 
 
 class ChatMessage(BaseModel):
@@ -109,10 +147,14 @@ class ChatRequest(BaseModel):
     pause_time: float
     chat_history: list[ChatMessage] = []
     visual_segments: list[dict] = []
+    sid: str | None = None               # audit-trail context
+    video_id: str | None = None
+    video_title: str | None = None
 
 
 class ChatResponse(BaseModel):
     answer: str
+    sources: list[dict] = []             # transcript lines the answer was based on
 
 
 class PlaylistVideoItem(BaseModel):
@@ -205,13 +247,51 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
     return transcript_result
 
 
+async def _serve_cached(request: TranscribeRequest, cached: dict) -> TranscriptResponse:
+    """Build the response from a saved copy, retrying Gemini only if it had found nothing."""
+    visuals = cached["visuals"]
+    if not visuals and time.time() - cached["visuals_tried_at"] > storage.VISUAL_RETRY_SECONDS:
+        try:
+            visuals = await analyze_video_visuals(request.url, 0)
+        except Exception as e:  # noqa: BLE001 - visuals are best-effort
+            print(f"[API] Visual retry failed ({type(e).__name__}: {e})")
+            visuals = []
+        _safe(storage.update_visuals, cached["video_id"], visuals)   # also records the attempt time
+
+    _audit("cache_hit", sid=request.sid, video_id=cached["video_id"], video_title=cached["title"],
+           extra={"segments": len(cached["segments"]), "visuals": len(visuals)})
+    print(f"[API] Served '{cached['title']}' from the saved copy ({len(cached['segments'])} segments)")
+    return TranscriptResponse(
+        video_id=cached["video_id"],
+        title=cached["title"],
+        duration=cached["duration"],
+        thumbnail=cached["thumbnail"],
+        segments=[TranscriptSegment(**seg) for seg in cached["segments"]],
+        words=[WordTimestamp(**w) for w in cached["words"]],
+        visual_segments=[VisualSegment(**v) for v in visuals],
+        full_text=cached["full_text"],
+        detected_language=cached["language"],
+        from_cache=True,
+        cached_at=cached["updated_at"],
+    )
+
+
 @app.post("/api/transcribe", response_model=TranscriptResponse)
-async def transcribe_video(request: VideoRequest):
+async def transcribe_video(request: TranscribeRequest):
     """
     Takes a YouTube URL, runs the audio transcript and Gemini visual analysis
     concurrently, and returns timestamped transcript + visual segments.
+
+    A video that was transcribed before is served from the saved copy (instant, no AI
+    quota used) unless `refresh` is set or the copy is older than CACHE_TTL_DAYS.
     """
     try:
+        wanted_id = extract_video_id(request.url)
+        if wanted_id and not request.refresh:
+            cached = await asyncio.to_thread(_safe, storage.get_video, wanted_id)
+            if cached and (cached["segments"] or cached["visuals"]):
+                return await _serve_cached(request, cached)
+
         # Step 1: Kick off visual analysis immediately — it only needs the URL,
         # not the metadata, so it overlaps the (blocking) metadata + audio work.
         print(f"[API] Loading video: {request.url}")
@@ -229,7 +309,20 @@ async def transcribe_video(request: VideoRequest):
         # Step 3: Collect the visual analysis (already running in parallel).
         visual_segments = await vision_task
 
-        # Step 3: Return combined response
+        # Step 4: Save a copy so the next visit to this video is instant.
+        if transcript_result["segments"] or visual_segments:
+            await asyncio.to_thread(
+                _safe, storage.save_video, video_info["id"],
+                title=video_info["title"], duration=video_info["duration"],
+                thumbnail=video_info["thumbnail"], language=transcript_result["detected_language"],
+                full_text=transcript_result["full_text"], segments=transcript_result["segments"],
+                words=transcript_result.get("words", []), visuals=visual_segments,
+            )
+        _audit("transcribe", sid=request.sid, video_id=video_info["id"], video_title=video_info["title"],
+               extra={"segments": len(transcript_result["segments"]), "visuals": len(visual_segments),
+                      "language": transcript_result["detected_language"], "refresh": request.refresh})
+
+        # Step 5: Return combined response
         return TranscriptResponse(
             video_id=video_info["id"],
             title=video_info["title"],
@@ -260,23 +353,31 @@ async def transcribe_video(request: VideoRequest):
 @app.post("/api/summarize", response_model=SummarizeResponse)
 def summarize_video(request: SummarizeRequest):
     """
-    Summarize transcript content up to the pause point using Groq LLM.
+    Summarize transcript content up to the pause point using Groq LLM, then (unless
+    turned off) fact-check the summary against the transcript.
     """
     try:
         print(f"[API] Summarizing transcript up to {request.pause_time:.1f}s "
-              f"({len(request.segments)} total segments)")
+              f"({len(request.segments)} total segments, fact_check={request.fact_check})")
 
-        summary = summarize_transcript(
-            request.segments, request.pause_time, request.visual_segments
+        res = summarize_with_check(
+            request.segments, request.pause_time, request.visual_segments, request.fact_check
         )
         segments_used = len([s for s in request.segments if s["start"] <= request.pause_time])
 
         print(f"[API] Summary generated ({segments_used} segments used)")
 
+        if not res.get("empty"):
+            _audit("summary", sid=request.sid, video_id=request.video_id, video_title=request.video_title,
+                   answer=res["summary"], model=res.get("model"), latency_ms=res.get("latency_ms"),
+                   prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
+                   extra={"pause_time": request.pause_time, "fact_check": res.get("fact_check")})
+
         return SummarizeResponse(
-            summary=summary,
+            summary=res["summary"],
             pause_time=request.pause_time,
             segments_used=segments_used,
+            fact_check=res.get("fact_check"),
         )
 
     except ValueError as e:
@@ -289,7 +390,8 @@ def summarize_video(request: SummarizeRequest):
 @app.post("/api/chat", response_model=ChatResponse)
 def chat_about_video(request: ChatRequest):
     """
-    Answer a user's question about the video using RAG with transcript context.
+    Answer a user's question about the video using RAG with transcript context,
+    and report which transcript lines the answer was based on.
     """
     try:
         print(f"[API] Chat question: '{request.question[:80]}...' "
@@ -297,7 +399,7 @@ def chat_about_video(request: ChatRequest):
 
         history = [{"role": m.role, "content": m.content} for m in request.chat_history]
 
-        answer = chat_with_context(
+        res = chat_with_sources(
             question=request.question,
             segments=request.segments,
             pause_time=request.pause_time,
@@ -305,9 +407,15 @@ def chat_about_video(request: ChatRequest):
             visual_segments=request.visual_segments,
         )
 
-        print(f"[API] Chat answer generated ({len(answer)} chars)")
+        print(f"[API] Chat answer generated ({len(res['answer'])} chars, {len(res['sources'])} sources)")
 
-        return ChatResponse(answer=answer)
+        _audit("chat", sid=request.sid, video_id=request.video_id, video_title=request.video_title,
+               question=request.question, answer=res["answer"], sources=res["sources"],
+               model=res.get("model"), latency_ms=res.get("latency_ms"),
+               prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
+               extra={"pause_time": request.pause_time})
+
+        return ChatResponse(answer=res["answer"], sources=res["sources"])
 
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -426,6 +534,37 @@ def set_pause(data: dict):
 def get_pause(sid: str = _DEFAULT_SID):
     """Returns the most recently stored pause time for this browser session."""
     return {"time": _pause_store.get(sid[:64])}
+
+
+@app.get("/api/audit")
+def audit_list(q: str | None = None, kind: str | None = None, video_id: str | None = None,
+               limit: int = 200, offset: int = 0):
+    """Audit-trail rows (newest first), filtered by text, kind or video."""
+    return {"events": _safe(storage.query_events, q, kind, video_id, limit, offset) or []}
+
+
+@app.get("/api/audit/stats")
+def audit_stats(days: int = 30):
+    """Totals and per-day numbers for the audit page."""
+    return _safe(storage.event_stats, days) or {}
+
+
+@app.delete("/api/audit")
+def audit_clear():
+    """Delete the whole audit history."""
+    return {"deleted": _safe(storage.clear_events) or 0}
+
+
+@app.get("/api/cache")
+def cache_list():
+    """Videos that have a saved copy."""
+    return {"videos": _safe(storage.list_videos) or [], "ttl_days": storage.CACHE_TTL_DAYS}
+
+
+@app.delete("/api/cache/{video_id}")
+def cache_delete(video_id: str):
+    """Forget the saved copy of one video."""
+    return {"deleted": bool(_safe(storage.delete_video, video_id))}
 
 
 @app.get("/api/health")
