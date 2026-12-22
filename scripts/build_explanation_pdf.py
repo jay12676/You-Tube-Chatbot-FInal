@@ -413,6 +413,15 @@ def build():
     body(pdf, "The global priority list is now only a last resort, so it can never override the real "
               "language. Returns {segments, words, full_text, detected_language}, or None (no captions) "
               "→ fall back to Deepgram.")
+    body(pdf, "correct_language(code, text): the language badge is checked against the script the "
+              "words are written in. A Tamil Short's auto-captions came labelled 'ko' (Korean), so "
+              "the badge said KO. Now, if at least half the letters are in a script that belongs to "
+              "one language (Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati, Punjabi, Thai, "
+              "Korean, Japanese kana, Greek, Hebrew and others) and the label disagrees, the label "
+              "becomes that language. It runs on captions, on Deepgram results and on saved copies, "
+              "so old wrong labels are fixed without a re-transcribe. Scripts shared by several "
+              "languages (Latin, Devanagari, Arabic, Cyrillic, Chinese characters) are never "
+              "relabelled, because the script alone can't tell Hindi from Marathi or Arabic from Urdu.")
     h2(pdf, "6.2  deepgram_service.py")
     body(pdf, "Used when captions are missing. ffprobe reads duration; ffmpeg splits into 5-min "
               "chunks; all chunks go to Deepgram at once (asyncio.gather); results merge with each "
@@ -757,9 +766,11 @@ def build():
         "test_youtube_video.py — clean-URL + noplaylist behaviour, and playlist handling "
         "(skip unavailable entries, accurate error messages).",
         "test_caption_service.py — original-language selection, mislabelled-track skipping, "
-        "stripping of [Music]/[♪♪♪] tags, and YouTube blocking reported as its own error.",
+        "stripping of [Music]/[♪♪♪] tags, YouTube blocking reported as its own error, and a "
+        "wrong language label corrected from the text's script (shared scripts never changed).",
         "test_transcribe_notices.py — the messages after a blocked/near-empty transcript or a "
-        "Gemini daily limit, a good saved copy kept, junk not saved, Gemini given the length.",
+        "Gemini daily limit, a good saved copy kept, junk not saved, Gemini given the length, "
+        "and mislabelled captions and old saved copies shown with the right language.",
         "test_friendly_errors.py — Groq/Gemini/Deepgram/YouTube limits → one sentence and 429, "
         "unknown errors unchanged, and the export's X-Notices header.",
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
@@ -790,7 +801,7 @@ def build():
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "118 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
+    body(pdf, "167 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome (22 of 22 checks passed, "
               "including: summary shown while its check is still running, the check result replacing "
@@ -1230,6 +1241,13 @@ def build():
        "'Woman eats chips on the train' and a 'Main Events' list; the PDF says 'Scene notes'. "
        "Checked on both kinds: the film came out as scene notes, an English neural-network "
        "lecture stayed study notes.")
+    qa(pdf, "A Tamil Short showed a KO (Korean) badge. Why?",
+       "YouTube's own auto-captions were labelled 'ko' even though the words are Tamil script, "
+       "and the app trusted the label. Now the label is checked against the script of the text: "
+       "Tamil letters mean Tamil, whatever the label says. Saved copies are corrected when "
+       "loaded, so the Short showed TA straight away with no re-transcribe and no AI quota. "
+       "Hindi/Marathi, Arabic/Urdu, Chinese and Latin-script languages are left alone, since "
+       "their script is shared.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",

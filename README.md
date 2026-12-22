@@ -12,6 +12,7 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 - **Multimodal summary & chat** — the AI summary and chatbot answers blend what was *said* with what was *shown*
 - Works on **visuals-only videos** (no speech) — notes come from the visual content alone
 - Supports any language — fetches YouTube captions in the **video's original spoken language**, falls back to Deepgram
+- The language badge follows the **script the words are written in** — if YouTube or Deepgram labels a Tamil video "ko" (Korean), it shows TA. Scripts shared by several languages (Latin, Devanagari, Arabic, Cyrillic, Chinese characters) are never relabelled
 - Paste a **playlist URL** to load all videos — plays sequentially with a scrollable queue
 - Skip to the next playlist video any time with the **Next →** button
 - Pause the video → AI summary generated automatically
