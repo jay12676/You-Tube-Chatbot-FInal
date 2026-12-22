@@ -303,6 +303,41 @@ def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
         return event_id
 
 
+def add_to_event(event_id: int, *, usage: list[dict] | None = None, answer: str | None = None,
+                 extra: dict | None = None, latency_ms: int | None = None) -> bool:
+    """
+    Add a later step to an event already logged — e.g. a summary's fact-check, which now
+    runs after the summary is shown. Usage rows and totals are added, `extra` keys are
+    merged in, `answer` replaces the stored answer, latency is added. False if no such event.
+    """
+    items = _clean_usage(usage)
+    with _connect() as conn:
+        row = conn.execute("SELECT extra FROM events WHERE id = ?", (event_id,)).fetchone()
+        if not row:
+            return False
+        merged = {**_loads(row["extra"], {}), **(extra or {})}
+        conn.execute(
+            """UPDATE events SET
+                   prompt_tokens     = NULLIF(COALESCE(prompt_tokens, 0) + ?, 0),
+                   completion_tokens = NULLIF(COALESCE(completion_tokens, 0) + ?, 0),
+                   cost_usd          = CASE WHEN ? THEN ROUND(COALESCE(cost_usd, 0) + ?, 6) ELSE cost_usd END,
+                   latency_ms        = CASE WHEN ? IS NULL THEN latency_ms ELSE COALESCE(latency_ms, 0) + ? END,
+                   answer            = COALESCE(?, answer),
+                   extra             = ?
+               WHERE id = ?""",
+            (sum(u["input_tokens"] or 0 for u in items), sum(u["output_tokens"] or 0 for u in items),
+             bool(items), sum(u["cost_usd"] for u in items), latency_ms, latency_ms or 0, answer,
+             json.dumps(merged, ensure_ascii=False), event_id),
+        )
+        conn.executemany(
+            "INSERT INTO usage (event_id, provider, model, input_tokens, output_tokens, audio_seconds, "
+            "cost_usd, requests) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(event_id, u["provider"], u["model"], u["input_tokens"], u["output_tokens"],
+              u["audio_seconds"], u["cost_usd"], u["requests"]) for u in items],
+        )
+    return True
+
+
 def _event_row(r: sqlite3.Row) -> dict:
     d = dict(r)
     d["sources"] = _loads(d.get("sources"), None)

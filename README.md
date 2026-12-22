@@ -193,6 +193,7 @@ project/
 | POST | `/api/transcribe` | Load video, get transcript + word timestamps + visual segments (served from the saved copy when there is one; `refresh: true` forces a fresh run) |
 | POST | `/api/playlist` | Fetch all video metadata from a playlist URL |
 | POST | `/api/summarize` | Generate AI summary (spoken + visual) up to pause point, fact-checked unless `fact_check: false` |
+| POST | `/api/fact_check` | Fact-check a summary that is already shown (the app shows the summary first, then checks it here); waits out Groq's per-minute limit, and adds the result to the summary's audit row |
 | POST | `/api/chat` | Ask a question via RAG chatbot (spoken + visual context); returns the answer and its `sources` |
 | GET | `/api/audit` | List logged events (`q`, `kind`, `video_id`, `limit`, `offset`) |
 | GET | `/api/audit/stats` | Totals, average answer time, tokens, estimated cost, events per day |

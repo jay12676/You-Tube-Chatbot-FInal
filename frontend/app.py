@@ -1163,12 +1163,17 @@ if "force_refresh" not in st.session_state:
     st.session_state.force_refresh = False
 if "summary_check" not in st.session_state:
     st.session_state.summary_check = None     # fact-check result for the current summary
+if "check_pending" not in st.session_state:
+    st.session_state.check_pending = False    # summary shown; its fact-check still to run
+if "summary_event_id" not in st.session_state:
+    st.session_state.summary_event_id = None  # audit row of the current summary
 
 # RAG Chatbot state
 if "pause_time" not in st.session_state:
     st.session_state.pause_time = None
 if "summary" not in st.session_state:
     st.session_state.summary = None
+    st.session_state.check_pending = False
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 if "chatbot_active" not in st.session_state:
@@ -1230,6 +1235,7 @@ if load_clicked and url_input:
         st.session_state.transcript_data = None
         st.session_state.pause_time = None
         st.session_state.summary = None
+        st.session_state.check_pending = False
         st.session_state.chat_history = []
         st.session_state.chatbot_active = False
         with st.spinner("📋 Fetching playlist…"):
@@ -1288,6 +1294,7 @@ if _url_to_transcribe:
         st.session_state.notes_pdf = None
         st.session_state.pause_time = None
         st.session_state.summary = None
+        st.session_state.check_pending = False
         st.session_state.chat_history = []
         st.session_state.chatbot_active = False
         backend_clear_pause(timeout=2)
@@ -1465,6 +1472,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                     st.session_state.visual_segments = []
                     st.session_state.pause_time = None
                     st.session_state.summary = None
+                    st.session_state.check_pending = False
                     st.session_state.chat_history = []
                     st.session_state.chatbot_active = False
                     st.rerun()
@@ -1667,6 +1675,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
         st.session_state.summary_loading = True
         st.session_state.chatbot_active = True
         st.session_state.summary = None
+        st.session_state.check_pending = False
 
         try:
             with st.spinner("🤖 Generating AI summary..."):
@@ -1676,7 +1685,9 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                         "segments": st.session_state.transcript_data,
                         "pause_time": float(input_pause_time),
                         "visual_segments": st.session_state.get("visual_segments", []),
-                        "fact_check": bool(fact_check_on),
+                        # The check runs as a second step (below), so the summary shows
+                        # at once even when Groq's per-minute limit makes the check wait.
+                        "fact_check": False,
                         "sid": get_session_id(),
                         "video_id": st.session_state.video_id,
                         "video_title": st.session_state.video_title,
@@ -1687,7 +1698,9 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             if resp.status_code == 200:
                 data = resp.json()
                 st.session_state.summary = data["summary"]
-                st.session_state.summary_check = data.get("fact_check")
+                st.session_state.summary_check = None
+                st.session_state.summary_event_id = data.get("event_id")
+                st.session_state.check_pending = bool(fact_check_on)
                 st.session_state.summary_loading = False
                 st.rerun()
             else:
@@ -1729,10 +1742,42 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                             for _r in _fc.get("kept") or []:
                                 st.markdown(f"- ⚠️ **still in the summary:** {_r.get('claim', '')}"
                                             + (f" — _{_r['reason']}_" if _r.get("reason") else ""))
+                if st.session_state.check_pending:
+                    st.caption("🔍 Fact-checking the summary against the transcript… "
+                               "(on Groq's free tier this can take up to a minute)")
                 st.caption(
                     f"📝 {segments_used} segments analyzed  ·  "
                     f"⏱️ Content: 0:00 → {pt_str}  ·  🤖 Powered by Groq"
                 )
+
+            # Second step: fact-check the summary that is already on screen. Nothing is
+            # drawn between the request and saving its result, and the flag is cleared
+            # first, so an interrupted check is never sent twice.
+            if st.session_state.check_pending:
+                st.session_state.check_pending = False
+                try:
+                    _r = requests.post(
+                        f"{BACKEND_URL}/api/fact_check",
+                        json={
+                            "summary": st.session_state.summary,
+                            "segments": st.session_state.transcript_data,
+                            "pause_time": float(pt),
+                            "visual_segments": st.session_state.get("visual_segments", []),
+                            "event_id": st.session_state.summary_event_id,
+                        },
+                        timeout=300,
+                    )
+                    if _r.status_code == 200:
+                        _d = _r.json()
+                        st.session_state.summary = _d["summary"]
+                        st.session_state.summary_check = _d["fact_check"]
+                    else:
+                        st.session_state.summary_check = {"status": "skipped",
+                                                          "reason": f"error {_r.status_code}"}
+                except Exception as _e:
+                    st.session_state.summary_check = {"status": "skipped",
+                                                      "reason": f"could not reach the backend ({type(_e).__name__})"}
+                rerun_fragment()
 
         # Chat interface
         if st.session_state.chatbot_active and st.session_state.summary:
@@ -1746,6 +1791,8 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 for msg in st.session_state.chat_history:
                     with st.chat_message(msg["role"]):
                         st.write(msg["content"])
+                        if msg.get("pause"):
+                            st.caption(f"⏸️ Based on the video up to {format_duration(int(msg['pause']))}")
                         if msg.get("sources"):
                             st.iframe(sources_html(msg["sources"]), height="content")
 
@@ -1762,6 +1809,11 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                     with st.chat_message("assistant"):
                         st.write("⏳ Thinking…")
 
+                # Answer from the video up to where the viewer LAST paused — they may
+                # have watched on since the summary was made. Falls back to the
+                # summary's pause point if the player hasn't reported one.
+                ask_pause = float(backend_get_pause() or st.session_state.pause_time or 0)
+
                 # Nothing that draws on screen sits between the slow request and
                 # saving its answer, so the answer is never lost if the page is
                 # asked to refresh while we wait.
@@ -1771,7 +1823,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                         json={
                             "question": user_question,
                             "segments": st.session_state.transcript_data,
-                            "pause_time": float(st.session_state.pause_time),
+                            "pause_time": ask_pause,
                             "chat_history": [
                                 {"role": m["role"], "content": m["content"]}
                                 for m in st.session_state.chat_history[:-1]
@@ -1791,7 +1843,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                     answer, sources = f"Could not connect to backend: {str(e)}", []
 
                 st.session_state.chat_history.append(
-                    {"role": "assistant", "content": answer, "sources": sources}
+                    {"role": "assistant", "content": answer, "sources": sources, "pause": ask_pause}
                 )
                 # Rerun only this fragment — video player is untouched.
                 # (A bare st.rerun() defaults to scope="app" and would re-run the

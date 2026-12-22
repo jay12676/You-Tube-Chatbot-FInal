@@ -23,6 +23,15 @@ FACT_CHECK_EFFORT = os.getenv("FACT_CHECK_EFFORT", "low")
 # private "thinking", so 1024 sometimes cut the summary off mid-sentence.
 SUMMARY_MAX_TOKENS = 2048
 
+# Groq's free tier allows about 8,000 tokens per MINUTE, and a summary of a few minutes of
+# video uses most of that — so the fact-check right after it is often told "rate limit,
+# try again in N seconds". The check then waits that long and tries again (at most
+# RATE_LIMIT_MAX_WAITS times, never longer than RATE_LIMIT_MAX_WAIT_S at once). A DAILY
+# limit is not waited for: it only resets hours later.
+RATE_LIMIT_MAX_WAITS = 3
+RATE_LIMIT_MAX_WAIT_S = 65.0
+_sleep = time.sleep          # tests replace this so they don't really wait
+
 
 def _get_client() -> Groq:
     """Create and return a Groq client."""
@@ -73,9 +82,15 @@ def _usage(response) -> tuple[int, int]:
     return int(getattr(u, "prompt_tokens", 0) or 0), int(getattr(u, "completion_tokens", 0) or 0)
 
 
-def _complete(messages: list[dict], **kwargs) -> dict:
-    """One Groq call, returning the text plus what the audit trail needs."""
+def _complete(messages: list[dict], *, max_retries: int | None = None, **kwargs) -> dict:
+    """One Groq call, returning the text plus what the audit trail needs.
+
+    max_retries=0 turns off the Groq library's own quiet retries, for callers that
+    handle rate limits themselves (the fact-check).
+    """
     client = _get_client()
+    if max_retries is not None and hasattr(client, "with_options"):
+        client = client.with_options(max_retries=max_retries)
     t0 = time.perf_counter()
     response = client.chat.completions.create(model=MODEL, messages=messages, **kwargs)
     pt, ct = _usage(response)
@@ -264,6 +279,45 @@ def _remove_quotes(summary: str, quotes: list[str]) -> tuple[str, list[bool]]:
     return text, found
 
 
+def _is_rate_limit(e: Exception) -> bool:
+    return getattr(e, "status_code", None) == 429 or type(e).__name__ == "RateLimitError"
+
+
+def _is_daily_limit(e: Exception) -> bool:
+    msg = str(e)
+    return any(k in msg for k in ("per day", "(RPD)", "(TPD)"))
+
+
+def _rate_limit_wait(e: Exception) -> float | None:
+    """
+    Seconds Groq asks us to wait before trying again, or None when waiting won't help
+    (not a rate limit, a daily limit, or a wait longer than RATE_LIMIT_MAX_WAIT_S).
+    """
+    if not _is_rate_limit(e) or _is_daily_limit(e):
+        return None
+    secs = None
+    headers = getattr(getattr(e, "response", None), "headers", None) or {}
+    try:
+        secs = float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(e))
+        if m:
+            secs = int(m.group(1) or 0) * 60 + float(m.group(2))
+    if secs is None:
+        secs = 10.0                       # a rate limit without a hint: a short pause
+    secs += 1.0                           # a little margin past the reset
+    return secs if secs <= RATE_LIMIT_MAX_WAIT_S else None
+
+
+def _skip_reason(e: Exception) -> str:
+    """Plain-words reason for a skipped fact-check."""
+    if _is_rate_limit(e):
+        if _is_daily_limit(e):
+            return "Groq's free daily limit is used up; it resets within a day"
+        return "Groq's free per-minute limit was still busy after waiting; try again in a minute"
+    return type(e).__name__
+
+
 def fact_check_summary(summary: str, context: str) -> dict:
     """
     Check every claim in `summary` against the transcript `context` it was written
@@ -308,12 +362,16 @@ a bullet is. "reason" is one short sentence. If every statement is supported, "u
 Output JSON only — no prose, no markdown fences."""
 
     usage = _no_usage()
-    try:
-        data = None
-        for attempt in (1, 2):
+
+    def ask() -> dict:
+        """One check request, waiting out per-minute rate limits (the wait counts as time taken)."""
+        nonlocal usage
+        waits = 0
+        while True:
             try:
-                res = _complete(
+                return _complete(
                     [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                    max_retries=0,
                     temperature=0.0,
                     max_tokens=4000,
                     response_format={"type": "json_object"},
@@ -322,7 +380,23 @@ Output JSON only — no prose, no markdown fences."""
                     extra_body={"reasoning_effort": FACT_CHECK_EFFORT},
                 )
             except Exception as e:  # noqa: BLE001
-                usage = _add_usage(usage, {**_no_usage(), "requests": 1})   # it was still sent
+                wait = _rate_limit_wait(e)
+                if wait is None or waits >= RATE_LIMIT_MAX_WAITS:
+                    raise
+                waits += 1
+                print(f"[FactCheck] Groq rate limit — waiting {wait:.0f}s, then trying again ({waits}/{RATE_LIMIT_MAX_WAITS})")
+                _sleep(wait)
+                usage = _add_usage(usage, {**_no_usage(), "latency_ms": int(wait * 1000)})
+
+    try:
+        data = None
+        for attempt in (1, 2):
+            try:
+                res = ask()
+            except Exception as e:  # noqa: BLE001
+                # A refused (rate-limited) request was never processed; anything else was.
+                if not _is_rate_limit(e):
+                    usage = _add_usage(usage, {**_no_usage(), "requests": 1})
                 # Sometimes the model spends its whole budget thinking and writes no JSON at all
                 # (Groq answers 400 json_validate_failed). That is random, so try once more.
                 if attempt == 1 and "json_validate_failed" in str(e):
@@ -361,7 +435,14 @@ Output JSON only — no prose, no markdown fences."""
 
     except Exception as e:  # noqa: BLE001 - the fact-check must never break the summary
         print(f"[FactCheck] skipped ({type(e).__name__}: {e})")
-        return _result(summary, "skipped", usage, reason=f"{type(e).__name__}")
+        return _result(summary, "skipped", usage, reason=_skip_reason(e))
+
+
+def fact_check_for(summary: str, segments: list[dict], pause_time: float,
+                   visual_segments: list[dict] | None = None) -> dict:
+    """Fact-check a summary that was written earlier, rebuilding the same context it came from."""
+    context = _build_context(segments, visual_segments, pause_time)
+    return fact_check_summary(summary, context)
 
 
 def summarize_with_check(

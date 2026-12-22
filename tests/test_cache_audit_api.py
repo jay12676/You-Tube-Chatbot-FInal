@@ -163,3 +163,35 @@ def test_deepgram_minutes_are_logged_when_there_are_no_captions(monkeypatch):
     assert dg["audio_seconds"] == 600.0 and abs(dg["cost_usd"] - 10 * storage.DEEPGRAM_PRICE_PER_MIN) < 1e-9
     stats = storage.event_stats()["by_provider"]
     assert stats["deepgram"]["audio_seconds"] == 600.0 and stats["gemini"]["input_tokens"] == 9000
+
+
+def test_summary_then_separate_fact_check_updates_the_same_audit_row(monkeypatch):
+    monkeypatch.setattr(main, "summarize_with_check", lambda *a, **k: {
+        "summary": "- A\n- B made up", "fact_check": None, "empty": False, "prompt_tokens": 3000,
+        "completion_tokens": 200, "latency_ms": 2000, "model": "m", "requests": 1})
+    monkeypatch.setattr(main, "fact_check_for", lambda summary, segs, pause, vis: {
+        "summary": "- A", "status": "revised", "checked": 2, "removed": [{"claim": "B made up", "reason": "x"}],
+        "kept": [], "reason": "", "prompt_tokens": 3500, "completion_tokens": 100, "latency_ms": 9000,
+        "model": "m", "requests": 1})
+    seg = [{"text": "A", "start": 0.0, "end": 1.0}]
+    s = client.post("/api/summarize", json={"segments": seg, "pause_time": 5, "fact_check": False,
+                                            "video_id": VID, "video_title": "T"}).json()
+    assert s["event_id"] and s["fact_check"] is None
+
+    r = client.post("/api/fact_check", json={"summary": s["summary"], "segments": seg, "pause_time": 5,
+                                             "event_id": s["event_id"]}).json()
+    assert r["summary"] == "- A" and r["fact_check"]["status"] == "revised"
+    assert "prompt_tokens" not in r["fact_check"]
+
+    ev = storage.query_events(kind="summary")[0]
+    assert ev["answer"] == "- A" and ev["extra"]["fact_check"]["status"] == "revised"
+    assert ev["prompt_tokens"] == 6500 and ev["latency_ms"] == 11000
+    assert sum(u["requests"] for u in ev["usage"]) == 2
+
+
+def test_fact_check_without_an_audit_row_still_works(monkeypatch):
+    monkeypatch.setattr(main, "fact_check_for", lambda *a: {
+        "summary": "S", "status": "skipped", "checked": 0, "removed": [], "kept": [], "reason": "busy",
+        "prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0, "model": "m", "requests": 0})
+    r = client.post("/api/fact_check", json={"summary": "S", "segments": [], "pause_time": 1})
+    assert r.status_code == 200 and r.json()["fact_check"]["status"] == "skipped"

@@ -277,3 +277,70 @@ def test_a_failed_check_request_is_still_counted(monkeypatch):
     monkeypatch.setattr(gs, "_get_client", lambda: fake)
     r = gs.fact_check_summary(SUMMARY, "ctx")
     assert r["status"] == "skipped" and r["requests"] == 2           # both attempts were sent
+
+
+class _RateLimit(Exception):
+    status_code = 429
+
+
+def _flaky_client(errors, reply):
+    """Raises each error in turn, then answers with `reply`."""
+    state = {"n": 0}
+
+    def create(**kw):
+        state["n"] += 1
+        if state["n"] <= len(errors):
+            raise errors[state["n"] - 1]
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))],
+                               usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5))
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client.with_options = lambda **kw: client
+    return client, state
+
+
+def test_rate_limit_wait_reads_groqs_hint():
+    assert gs._rate_limit_wait(_RateLimit("Rate limit reached ... Please try again in 7.5s.")) == 8.5
+    assert gs._rate_limit_wait(_RateLimit("Please try again in 1m30s")) is None         # 91s > cap
+    assert gs._rate_limit_wait(_RateLimit("Please try again in 1m2s")) == 63.0
+    assert gs._rate_limit_wait(_RateLimit("Limit on tokens per day (TPD) ... try again in 3s")) is None
+    assert gs._rate_limit_wait(RuntimeError("something else")) is None
+    assert gs._rate_limit_wait(_RateLimit("busy")) == 11.0                              # no hint
+
+
+def test_fact_check_waits_out_a_rate_limit_then_succeeds(monkeypatch):
+    slept = []
+    monkeypatch.setattr(gs, "_sleep", slept.append)
+    client, state = _flaky_client([_RateLimit("try again in 20s"), _RateLimit("try again in 4s")],
+                                  _fc({"claims_checked": 3, "unsupported": []}))
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    r = gs.fact_check_summary(SUMMARY, "ctx")
+    assert r["status"] == "clean" and slept == [21.0, 5.0] and state["n"] == 3
+    assert r["requests"] == 1                       # refused requests were never processed
+    assert r["latency_ms"] >= 26000                 # the waiting is part of the time taken
+
+
+def test_fact_check_gives_up_on_a_daily_limit_without_waiting(monkeypatch):
+    slept = []
+    monkeypatch.setattr(gs, "_sleep", slept.append)
+    client, _ = _flaky_client([_RateLimit("Limit on requests per day (RPD): try again in 9h")], "{}")
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    r = gs.fact_check_summary(SUMMARY, "ctx")
+    assert r["status"] == "skipped" and slept == [] and "daily" in r["reason"]
+
+
+def test_fact_check_stops_waiting_after_the_limit(monkeypatch):
+    slept = []
+    monkeypatch.setattr(gs, "_sleep", slept.append)
+    client, state = _flaky_client([_RateLimit("try again in 2s")] * 10, "{}")
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    r = gs.fact_check_summary(SUMMARY, "ctx")
+    assert r["status"] == "skipped" and "per-minute" in r["reason"]
+    assert len(slept) == gs.RATE_LIMIT_MAX_WAITS and r["summary"] == SUMMARY
+
+
+def test_fact_check_for_rebuilds_the_summary_context(monkeypatch):
+    client, calls = _client(_fc({"claims_checked": 1, "unsupported": []}))
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    r = gs.fact_check_for("- 30 outlets.", SEGS, 60, VIS)
+    prompt = json.dumps(calls[0]["messages"], ensure_ascii=False)
+    assert r["status"] == "clean" and "30 outlets in Haryana" in prompt and "expand" not in prompt

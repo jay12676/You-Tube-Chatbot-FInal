@@ -30,7 +30,7 @@ from backend.services.youtube_service import (
 from backend.services.deepgram_service import transcribe_audio
 from backend.services.caption_service import get_youtube_captions
 from backend.services.groq_service import (
-    summarize_with_check, chat_with_sources, generate_study_notes,
+    summarize_with_check, fact_check_for, chat_with_sources, generate_study_notes,
 )
 from backend.services import storage
 from backend.services.vision_service import analyze_video_visuals_detailed
@@ -48,9 +48,9 @@ def _safe(fn, *args, **kwargs):
         return None
 
 
-def _audit(kind: str, **fields) -> None:
-    """Add a row to the audit trail (best-effort)."""
-    _safe(storage.log_event, kind, **fields)
+def _audit(kind: str, **fields) -> int | None:
+    """Add a row to the audit trail (best-effort). Returns its id, or None."""
+    return _safe(storage.log_event, kind, **fields)
 
 
 @asynccontextmanager
@@ -134,6 +134,20 @@ class SummarizeResponse(BaseModel):
     pause_time: float
     segments_used: int
     fact_check: dict | None = None       # {status, checked, removed[], reason}
+    event_id: int | None = None          # audit row; pass it to /api/fact_check
+
+
+class FactCheckRequest(BaseModel):
+    summary: str
+    segments: list[dict]
+    pause_time: float
+    visual_segments: list[dict] = []
+    event_id: int | None = None          # the summary's audit row, to add the check to
+
+
+class FactCheckResponse(BaseModel):
+    summary: str                         # the summary with unsupported statements removed
+    fact_check: dict
 
 
 class ChatMessage(BaseModel):
@@ -389,8 +403,9 @@ def summarize_video(request: SummarizeRequest):
 
         print(f"[API] Summary generated ({segments_used} segments used)")
 
+        event_id = None
         if not res.get("empty"):
-            _audit("summary", sid=request.sid, video_id=request.video_id, video_title=request.video_title,
+            event_id = _audit("summary", sid=request.sid, video_id=request.video_id, video_title=request.video_title,
                    answer=res["summary"], model=res.get("model"), latency_ms=res.get("latency_ms"),
                    prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
                    requests=res.get("requests"),
@@ -401,6 +416,7 @@ def summarize_video(request: SummarizeRequest):
             pause_time=request.pause_time,
             segments_used=segments_used,
             fact_check=res.get("fact_check"),
+            event_id=event_id,
         )
 
     except ValueError as e:
@@ -408,6 +424,25 @@ def summarize_video(request: SummarizeRequest):
     except Exception as e:
         print(f"[API] Summarize error: {type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail=f"Summarization failed: {str(e)}")
+
+
+@app.post("/api/fact_check", response_model=FactCheckResponse)
+def fact_check_endpoint(request: FactCheckRequest):
+    """
+    Fact-check a summary that is already on screen (the app shows the summary first and
+    checks it here, because on Groq's free tier the check often has to wait for the
+    per-minute limit). Never fails: a check that can't run comes back as "skipped".
+    """
+    fc = fact_check_for(request.summary, request.segments, request.pause_time, request.visual_segments)
+    usage = {k: fc.pop(k, None) for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model", "requests")}
+    summary = fc.pop("summary")
+    print(f"[API] Fact-check: {fc.get('status')} ({usage.get('requests')} requests, {usage.get('latency_ms')} ms)")
+    if request.event_id:
+        _safe(storage.add_to_event, request.event_id,
+              usage=[{"provider": "groq", "model": usage.get("model"), "requests": usage.get("requests"),
+                      "input_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens")}],
+              answer=summary, extra={"fact_check": fc}, latency_ms=usage.get("latency_ms"))
+    return FactCheckResponse(summary=summary, fact_check=fc)
 
 
 @app.post("/api/chat", response_model=ChatResponse)
