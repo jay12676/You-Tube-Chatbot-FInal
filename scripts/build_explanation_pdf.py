@@ -441,7 +441,10 @@ def build():
     body(pdf, "Sends the video URL to Gemini, gets JSON moments {timestamp, end, frame, label, "
               "description}. 'frame' is the second inside the moment where the description is most "
               "clearly visible; the study-notes screenshot is taken there, and it is ignored if it "
-              "falls outside its own moment. Robustness: URL normalisation, strict JSON parsing (MM:SS→seconds, drop "
+              "falls outside its own moment. The video is cut into fixed windows (30 s for videos up to "
+              "20 minutes, growing to at most 60 s) and the prompt lists every window, asking for "
+              "exactly one row each — so the timeline has the same steady detail on every run. "
+              "Robustness: URL normalisation, strict JSON parsing (MM:SS→seconds, drop "
               "bad rows, sort), retry on a transient Gemini 503 'high demand' (2s/5s/10s backoff — "
               "never on quota errors), and graceful empty [] on any other failure so it never "
               "breaks transcribe. When no visuals come back, the UI says so.")
@@ -496,10 +499,12 @@ def build():
               "and 3 seconds later, and if every try is blank the first frame is kept so the section "
               "still has an image.")
     body(pdf, "Before notes and frames are built, main.py THINS the visual moments (drop any <1s "
-              "after the previous one, then sample evenly down to at most 40). The same thinned list "
+              "after the previous one, then sample evenly down to at most 20). The same thinned list "
               "feeds both the Groq notes and the screenshots, so every section has exactly its own "
               "frame, and the Groq request stays inside the free-tier token limit however long the "
-              "video is.")
+              "video is. If Groq still answers 'request too large' (some scripts, like Tamil, use "
+              "many tokens per letter), the notes are asked for once more with shorter transcript "
+              "extracts (200 instead of 500 characters per moment).")
     h2(pdf, "6.7  storage.py (SQLite)")
     body(pdf, "Two tables. 'videos' holds one saved copy per video id: title, duration, thumbnail, "
               "language, the transcript (segments + words) and the visual moments, plus when it was "
@@ -629,8 +634,8 @@ def build():
     h2(pdf, "Flow D — Export Study Notes (PDF)")
     bullets(pdf, [
         "Pick scope, click Generate. 'Up to pause point' uses the live backend pause time.",
-        "Backend thins the visual moments (max 40), then runs IN PARALLEL: (a) Groq writes notes "
-        "JSON; (b) download video + ffmpeg frames. Same list for both → one screenshot per section.",
+        "Backend thins the visual moments (max 20), then runs IN PARALLEL: (a) Groq writes notes "
+        "JSON; (b) ffmpeg screenshots from the chunked stream (full download only as fallback). Same list for both → one screenshot per section.",
         "fpdf2 assembles the PDF; bytes streamed back as a download named after the video title.",
     ])
 
@@ -649,8 +654,8 @@ def build():
         "Gemini: ~20 vision requests/day per model. Swap GEMINI_VISION_MODEL for a fresh quota. "
         "Transient 503 'high demand' errors are retried; quota errors are not.",
         "Groq (gpt-oss-120b, free tier): about 8,000 tokens per minute and 100 requests per day "
-        "(read from Groq's own x-ratelimit headers). Notes are capped at 40 moments so the request "
-        "fits; the fact-check waits out the per-minute limit instead of failing. Two summaries "
+        "(read from Groq's own x-ratelimit headers). Notes are capped at 20 moments so the request "
+        "fits (40 asked for 9,916 tokens and failed); the fact-check waits out the per-minute limit instead of failing. Two summaries "
         "within about a minute will still be slow, because the first used up that minute.",
     ])
     h2(pdf, "Cleanup on failure")
@@ -732,7 +737,10 @@ def build():
         "transcribe, captions and saved copies logged as free, Deepgram minutes when there "
         "are no captions, and a separate fact-check adding to the summary's audit row.",
         "test_vision_service.py — also Gemini's reported token counts (thinking tokens count "
-        "as output), and Deepgram's reported audio length.",
+        "as output), Deepgram's reported audio length, and the window list in the prompt "
+        "(30-60 s by video length, HH:MM:SS over an hour).",
+        "test_groq_notes.py — also the 'too large' retry with shorter narration, no retry on other "
+        "errors, and 'Scene N -' prefixes removed from headings.",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
@@ -1134,6 +1142,19 @@ def build():
        "few seconds. Gemini now also returns the second that best shows its description, and "
        "the screenshot is taken there (never past the pause). Re-checked on the same video: "
        "the chips, phone call and train scenes now match their notes.")
+    qa(pdf, "After a Re-transcribe the same video gave only 4 sections for 7 minutes. Why?",
+       "Gemini decides how to split a video, and it was not consistent: the same film came back "
+       "as 32 moments once and 8 the next time, each 2-3 minutes long, so the notes had few "
+       "sections and a long stretch's one screenshot often missed. First I asked it to keep "
+       "moments under 30 seconds — it ignored that (12, then 9 moments). What worked: the prompt "
+       "now lists every window (00:00-00:30, 00:30-01:00, ...) and asks for one row each; the "
+       "same video then gave exactly 40 moments of 30 s, and up to 7:06 the notes had 15 "
+       "sections instead of 4, most pictures matching. That exposed a second limit: 40 moments "
+       "made the whole-video notes request 9,916 tokens, over Groq's 8,000 a minute, and the "
+       "notes silently fell back to plain 'Scene' headings. So notes now use at most 20 moments "
+       "(about one a minute), retry once with shorter extracts if still too large, and lose the "
+       "'Scene 0 -' prefix the model sometimes added. Whole video re-checked: 20 sections, 20 "
+       "screenshots, real notes, about 45 s.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",
