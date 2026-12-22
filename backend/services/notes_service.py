@@ -290,6 +290,10 @@ def build_study_notes_pdf(notes: dict, frames: dict, video_meta: dict, scope_lab
     pdf.set_text_color(*_GREY)
     line(pdf, 6, f"Video: {video_meta.get('title', '')}")
     line(pdf, 6, f"Scope: {scope_label}")
+    story = notes.get("kind") == "story"
+    if story:
+        line(pdf, 6, "Type: Scene notes — this looks like a film or entertainment video, "
+                     "so the notes describe what happens instead of lessons.")
     pdf.ln(4)
 
     # ── Key Takeaways ──────────────────────────────────────────────────────
@@ -297,7 +301,7 @@ def build_study_notes_pdf(notes: dict, frames: dict, video_meta: dict, scope_lab
     if takeaways:
         pdf.set_font("DejaVu", size=14)
         pdf.set_text_color(*_DARK)
-        line(pdf, 9, "Key Takeaways")
+        line(pdf, 9, "Main Events" if story else "Key Takeaways")
         pdf.set_font("DejaVu", size=11)
         pdf.set_text_color(50, 50, 50)
         for k in takeaways:

@@ -37,7 +37,11 @@ GEMINI_PRICE_IN_PER_M = float(os.getenv("GEMINI_PRICE_IN_PER_M", "0.30"))    # G
 GEMINI_PRICE_OUT_PER_M = float(os.getenv("GEMINI_PRICE_OUT_PER_M", "2.50"))  # output incl. thinking tokens
 GEMINI_LITE_PRICE_IN_PER_M = float(os.getenv("GEMINI_LITE_PRICE_IN_PER_M", "0.10"))   # Flash-Lite models
 GEMINI_LITE_PRICE_OUT_PER_M = float(os.getenv("GEMINI_LITE_PRICE_OUT_PER_M", "0.40"))
-DEEPGRAM_PRICE_PER_MIN = float(os.getenv("DEEPGRAM_PRICE_PER_MIN", "0.0043"))  # Nova-2, per audio minute
+# Per audio minute, pre-recorded: Nova-3 multilingual about $0.0052, Nova-2 $0.0043.
+# DEEPGRAM_PRICE_PER_MIN overrides both.
+_DEEPGRAM_PRICE_ENV = os.getenv("DEEPGRAM_PRICE_PER_MIN")
+DEEPGRAM_PRICE_PER_MIN = float(_DEEPGRAM_PRICE_ENV or "0.0052")
+DEEPGRAM_NOVA2_PRICE_PER_MIN = float(_DEEPGRAM_PRICE_ENV or "0.0043")
 
 PROVIDERS = ("groq", "gemini", "deepgram")
 
@@ -232,7 +236,8 @@ def usage_cost(provider: str, input_tokens: int | None = None, output_tokens: in
                audio_seconds: float | None = None, model: str | None = None) -> float:
     """Estimated USD cost of one service's usage (tokens for Groq/Gemini, audio time for Deepgram)."""
     if provider == "deepgram":
-        return round((audio_seconds or 0) / 60 * DEEPGRAM_PRICE_PER_MIN, 6)
+        price = DEEPGRAM_NOVA2_PRICE_PER_MIN if (model or "").startswith("nova-2") else DEEPGRAM_PRICE_PER_MIN
+        return round((audio_seconds or 0) / 60 * price, 6)
     if provider == "gemini":
         lite = "lite" in (model or "").lower()
         p_in = GEMINI_LITE_PRICE_IN_PER_M if lite else GEMINI_PRICE_IN_PER_M

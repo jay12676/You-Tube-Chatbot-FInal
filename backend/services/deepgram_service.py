@@ -87,6 +87,17 @@ def _parse_deepgram_result(result: dict) -> dict:
             alt = channels[0].get("alternatives", [{}])[0]
             full_text = alt.get("transcript", "")
             dl = channels[0].get("detected_language")
+            if not dl:
+                # "multi" mode tags every word with its language; the video's language
+                # is the one most words are in (Hinglish → hi, not en).
+                counts: dict[str, int] = {}
+                for w in alt.get("words", []) or []:
+                    if w.get("language"):
+                        counts[w["language"]] = counts.get(w["language"], 0) + 1
+                if counts:
+                    dl = max(counts, key=counts.get)
+                elif alt.get("languages"):
+                    dl = alt["languages"][0]
             if dl:
                 detected_language = dl
 
@@ -217,16 +228,35 @@ def _split_audio(audio_path: str, chunk_sec: int) -> tuple[list, str | None]:
 # Core async transcription
 # ──────────────────────────────────────────────────────────────────────────────
 
+# nova-3 in "multi" mode transcribes each word in its own language. Tested on 2-minute
+# clips: a Tamil film (nova-2's language guess said Indonesian → 13 junk words; nova-3
+# multi → 149 Tamil words), a Hindi show (nova-2 → 61 words in English; nova-3 → 378
+# Hindi/Hinglish words) and an English lecture (same quality). nova-2's automatic
+# language detection is still used if DEEPGRAM_MODEL is set back to nova-2.
+DEEPGRAM_MODEL = os.getenv("DEEPGRAM_MODEL", "nova-3")
+DEEPGRAM_LANGUAGE = os.getenv("DEEPGRAM_LANGUAGE", "multi")
+
+
+def _language_params(model: str) -> dict:
+    if model.startswith("nova-3"):
+        return {"language": DEEPGRAM_LANGUAGE}
+    return {"detect_language": "true"}
+
+
 _DEEPGRAM_PARAMS = {
-    "model": os.getenv("DEEPGRAM_MODEL", "nova-2"),
+    "model": DEEPGRAM_MODEL,
     "smart_format": "true",
     "utterances": "true",
-    "detect_language": "true",
+    **_language_params(DEEPGRAM_MODEL),
     "paragraphs": "true",
     "punctuate": "true",
     "filler_words": "true",
     "diarize": "true",
 }
+
+
+_RETRY_STATUSES = (408, 429, 500, 502, 503, 504)
+_RETRY_DELAYS_S = (2, 5)
 
 
 async def _transcribe_single_file(audio_path: str, api_key: str, label: str = "") -> dict:
@@ -243,15 +273,28 @@ async def _transcribe_single_file(audio_path: str, api_key: str, label: str = ""
     tag = f" [{label}]" if label else ""
     print(f"[Deepgram]{tag} Sending {size_mb:.1f} MB …")
 
-    async with httpx.AsyncClient(timeout=600.0) as client:
-        response = await client.post(
-            DEEPGRAM_API_URL,
-            headers=headers,
-            params=_DEEPGRAM_PARAMS,
-            content=audio_data,
-        )
-        response.raise_for_status()
-        return _parse_deepgram_result(response.json())
+    # One failed chunk fails the whole video, and Deepgram now and then answers a chunk
+    # with a temporary error (a real run got "408 Request Timeout" on 1 of 4 chunks; the
+    # same file worked on the next try). Retry those; anything else fails at once.
+    for attempt in range(len(_RETRY_DELAYS_S) + 1):
+        try:
+            async with httpx.AsyncClient(timeout=600.0) as client:
+                response = await client.post(
+                    DEEPGRAM_API_URL,
+                    headers=headers,
+                    params=_DEEPGRAM_PARAMS,
+                    content=audio_data,
+                )
+                response.raise_for_status()
+                return _parse_deepgram_result(response.json())
+        except (httpx.HTTPStatusError, httpx.TransportError) as e:
+            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+            temporary = status is None or status in _RETRY_STATUSES
+            if not temporary or attempt == len(_RETRY_DELAYS_S):
+                raise
+            wait = _RETRY_DELAYS_S[attempt]
+            print(f"[Deepgram]{tag} temporary error ({status or type(e).__name__}); retrying in {wait}s")
+            await asyncio.sleep(wait)
 
 
 async def transcribe_audio(audio_path: str) -> dict:

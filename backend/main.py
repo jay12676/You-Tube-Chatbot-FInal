@@ -30,7 +30,7 @@ from backend.services.youtube_service import (
     extract_video_info, download_audio, download_video, extract_playlist_info, extract_video_id,
     get_frame_stream_url,
 )
-from backend.services.deepgram_service import transcribe_audio
+from backend.services.deepgram_service import transcribe_audio, DEEPGRAM_MODEL
 from backend.services.caption_service import get_youtube_captions, CaptionsBlocked
 from backend.services.friendly_errors import friendly_error, is_limit
 from backend.services.groq_service import (
@@ -369,7 +369,7 @@ def _transcribe_usage(transcript_result: dict, vision: dict | None) -> list[dict
     """What the outside services used for one transcription (captions are free)."""
     usage = []
     if transcript_result.get("source") == "deepgram":
-        usage.append({"provider": "deepgram", "model": os.getenv("DEEPGRAM_MODEL", "nova-2"),
+        usage.append({"provider": "deepgram", "model": DEEPGRAM_MODEL,
                       "audio_seconds": transcript_result.get("audio_seconds") or 0.0})
     if vision and vision.get("usage"):
         usage.append(vision["usage"])
@@ -702,7 +702,8 @@ async def export_notes(request: ExportNotesRequest):
 
     async def _build_notes() -> dict:
         return await asyncio.to_thread(
-            generate_study_notes, request.segments, scoped_visuals, pause
+            generate_study_notes, request.segments, scoped_visuals, pause,
+            video_title=video_info.get("title") or "",
         )
 
     try:

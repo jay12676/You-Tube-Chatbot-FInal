@@ -150,3 +150,30 @@ def test_notes_fallback_says_why(monkeypatch):
     out = gs.generate_study_notes([{"text": "a", "start": 1.0, "end": 2.0}],
                                   [{"start": 0.0, "end": 5.0, "label": "scene", "description": "d"}])
     assert out["title"] == "Study Notes" and "daily limit is used up" in out["problem"]
+
+
+def test_story_videos_get_scene_notes_and_lessons_stay_lessons(monkeypatch):
+    sent = []
+
+    def client(kind):
+        payload = json.dumps({"kind": kind, "title": "T", "key_takeaways": ["k"],
+                              "notes": [{"index": 0, "heading": "H", "note": "N"}]})
+
+        class _Completions:
+            def create(self, **kwargs):
+                sent.append(kwargs["messages"])
+                return _FakeResp(payload)
+
+        class _Client:
+            chat = type("Chat", (), {"completions": _Completions()})()
+        return _Client()
+
+    segs = [{"text": "a", "start": 1.0, "end": 2.0}]
+    vis = [{"start": 0.0, "end": 30.0, "label": "scene", "description": "d"}]
+    monkeypatch.setattr(gs, "_get_client", lambda: client("story"))
+    out = gs.generate_study_notes(segs, vis, video_title="Vettaikaaran Back to Back Scenes | Tamil")
+    assert out["kind"] == "story"
+    system, user = sent[-1][0]["content"], sent[-1][1]["content"]
+    assert "NEVER invent" in system and "Video title: Vettaikaaran" in user
+    monkeypatch.setattr(gs, "_get_client", lambda: client("anything else"))
+    assert gs.generate_study_notes(segs, vis)["kind"] == "lesson"     # unknown → lesson

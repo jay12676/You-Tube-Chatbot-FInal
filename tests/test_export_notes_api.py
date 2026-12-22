@@ -11,7 +11,7 @@ def test_export_notes_returns_pdf(monkeypatch):
     monkeypatch.setattr(main, "get_frame_stream_url", lambda vid: None)
     monkeypatch.setattr(main, "download_video", lambda url, vid: "fake.mp4")
     monkeypatch.setattr(main, "extract_frames", lambda video, ts, out_dir, max_frames=40, seek_at=None: {})
-    monkeypatch.setattr(main, "generate_study_notes", lambda segments, visual_segments, pause_time=None: {
+    monkeypatch.setattr(main, "generate_study_notes", lambda segments, visual_segments, pause_time=None, **k: {
         "title": "Notes", "key_takeaways": ["k"], "sections": [],
     })
     monkeypatch.setattr(main, "build_study_notes_pdf",
@@ -39,7 +39,7 @@ def test_export_notes_degrades_when_video_download_fails(monkeypatch):
 
     monkeypatch.setattr(main, "get_frame_stream_url", lambda vid: None)
     monkeypatch.setattr(main, "download_video", boom)
-    monkeypatch.setattr(main, "generate_study_notes", lambda segments, visual_segments, pause_time=None: {
+    monkeypatch.setattr(main, "generate_study_notes", lambda segments, visual_segments, pause_time=None, **k: {
         "title": "Notes", "key_takeaways": [], "sections": [],
     })
     monkeypatch.setattr(main, "build_study_notes_pdf",
@@ -78,7 +78,7 @@ def _export(monkeypatch, frames_for, stream="https://stream/x.m3u8", visuals=Non
 
     monkeypatch.setattr(main, "download_video", download)
     monkeypatch.setattr(main, "extract_frames", extract)
-    monkeypatch.setattr(main, "generate_study_notes", lambda segments, visual_segments, pause_time=None: {
+    monkeypatch.setattr(main, "generate_study_notes", lambda segments, visual_segments, pause_time=None, **k: {
         "title": "Notes", "key_takeaways": [], "sections": [],
     })
     monkeypatch.setattr(main, "build_study_notes_pdf",

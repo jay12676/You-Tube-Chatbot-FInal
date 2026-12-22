@@ -160,7 +160,8 @@ def test_deepgram_minutes_are_logged_when_there_are_no_captions(monkeypatch):
     assert client.post("/api/transcribe", json={"url": URL}).status_code == 200
     ev = storage.query_events(kind="transcribe")[0]
     dg = next(u for u in ev["usage"] if u["provider"] == "deepgram")
-    assert dg["audio_seconds"] == 600.0 and abs(dg["cost_usd"] - 10 * storage.DEEPGRAM_PRICE_PER_MIN) < 1e-9
+    expected = storage.usage_cost("deepgram", audio_seconds=600.0, model=main.DEEPGRAM_MODEL)
+    assert dg["audio_seconds"] == 600.0 and abs(dg["cost_usd"] - expected) < 1e-9
     stats = storage.event_stats()["by_provider"]
     assert stats["deepgram"]["audio_seconds"] == 600.0 and stats["gemini"]["input_tokens"] == 9000
 

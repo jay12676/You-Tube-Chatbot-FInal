@@ -75,7 +75,7 @@ def test_export_says_why_notes_and_screenshots_are_missing(monkeypatch):
         raise _err("yt_dlp.utils", "DownloadError", "HTTP Error 429: Too Many Requests")
     monkeypatch.setattr(main, "get_frame_stream_url", lambda vid: None)
     monkeypatch.setattr(main, "download_video", lambda url, vid: blocked(vid))
-    monkeypatch.setattr(main, "generate_study_notes", lambda s, v, p=None: {
+    monkeypatch.setattr(main, "generate_study_notes", lambda s, v, p=None, **k: {
         "title": "Study Notes", "key_takeaways": [], "sections": [],
         "problem": "Groq's free per-minute limit is busy (8,000 tokens a minute). Wait about a minute and try again."})
     monkeypatch.setattr(main, "build_study_notes_pdf", lambda n, f, m, s: b"%PDF-1.4 fake")
@@ -94,7 +94,7 @@ def test_export_without_problems_sends_no_notices(monkeypatch):
         "id": "vid123", "title": "T", "duration": 100, "thumbnail": "x"})
     monkeypatch.setattr(main, "get_frame_stream_url", lambda vid: "https://s/x.m3u8")
     monkeypatch.setattr(main, "extract_frames", lambda v, ts, d, max_frames=40, seek_at=None: {t: "f" for t in ts})
-    monkeypatch.setattr(main, "generate_study_notes", lambda s, v, p=None: {
+    monkeypatch.setattr(main, "generate_study_notes", lambda s, v, p=None, **k: {
         "title": "N", "key_takeaways": [], "sections": []})
     monkeypatch.setattr(main, "build_study_notes_pdf", lambda n, f, m, s: b"%PDF-1.4 fake")
     r = client.post("/api/export_notes", json={

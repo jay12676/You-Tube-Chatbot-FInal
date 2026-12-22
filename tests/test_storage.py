@@ -89,7 +89,7 @@ def test_retention_purges_old_rows_and_clear(monkeypatch):
 def test_usage_is_kept_per_service_and_totalled_on_the_event():
     eid = st.log_event("transcribe", video_id="v1", usage=[
         {"provider": "gemini", "model": "g", "input_tokens": 10_000, "output_tokens": 1_000},
-        {"provider": "deepgram", "model": "nova-2", "audio_seconds": 120},
+        {"provider": "deepgram", "model": "nova-3", "audio_seconds": 120},
         {"provider": "gemini", "input_tokens": 0, "output_tokens": 0},       # nothing used: dropped
     ])
     ev = st.query_events()[0]
@@ -167,3 +167,8 @@ def test_upgrade_counts_old_fact_checked_summaries_as_two_requests(tmp_path, mon
     assert st.event_stats()["by_provider"]["groq"]["requests"] == 6
     st._ready_paths.discard(path)                                    # running the upgrade again changes nothing
     assert st.event_stats()["by_provider"]["groq"]["requests"] == 6
+
+
+def test_deepgram_price_follows_the_model():
+    assert st.usage_cost("deepgram", audio_seconds=600, model="nova-3") == round(10 * st.DEEPGRAM_PRICE_PER_MIN, 6)
+    assert st.usage_cost("deepgram", audio_seconds=600, model="nova-2") == round(10 * st.DEEPGRAM_NOVA2_PRICE_PER_MIN, 6)

@@ -632,6 +632,7 @@ def generate_study_notes(
     segments: list[dict],
     visual_segments: list[dict] | None = None,
     pause_time: float | None = None,
+    video_title: str = "",
 ) -> dict:
     """
     Produce a study-notes structure for the PDF export.
@@ -731,29 +732,44 @@ def generate_study_notes(
             "note": e.get("note") or fallback_note,
         }
 
+    # A film scene turned into "study notes" got invented lessons ("Long-Term Family
+    # Planning…"). So the model first decides what kind of video it is and, for a story,
+    # writes plain scene notes instead.
     system_prompt = (
-        "You are an expert tutor writing study notes from a video. For each on-screen "
-        "moment you are given the narration spoken during it and a description of what is "
-        "shown. Write notes that TEACH the concept from the narration AND explain what the "
-        "on-screen visual/diagram shows and what it indicates or means — not a description "
-        "like 'an image appears'. Write notes a student can revise from. Respond with JSON only."
+        "You write notes from a video. For each on-screen moment you are given the narration "
+        "spoken during it and a description of what is shown. First decide what KIND of video "
+        "it is: a LESSON (lecture, tutorial, explainer, course, talk, how-to, review, news "
+        "analysis — something meant to teach or inform) or a STORY (film or TV scenes, drama, "
+        "comedy, music video, vlog, gameplay — entertainment). For a lesson, write study notes "
+        "that TEACH the concept and explain what each visual shows. For a story, write plain "
+        "scene notes: what happens, who is involved, what they say or decide — NEVER invent "
+        "lessons, morals or concepts the video does not teach. Respond with JSON only."
     )
+    title_line = f"Video title: {video_title}\n\n" if video_title else ""
+
     def _user_prompt(moments: list[dict]) -> str:
-        return f"""The video's moments (each with its timestamp, what is shown on screen, and the narration spoken at that point):
+        return f"""{title_line}The video's moments (each with its timestamp, what is shown on screen, and the narration spoken at that point):
 
 {json.dumps(moments, ensure_ascii=False)}
 
-Produce study notes as STRICT JSON with exactly this shape:
-{{"title": "concise descriptive title", "key_takeaways": ["bullet", ...], "notes": [{{"index": <int>, "heading": "short topic heading", "note": "2-4 sentence study note"}}]}}
+Produce notes as STRICT JSON with exactly this shape:
+{{"kind": "lesson" or "story", "title": "concise descriptive title", "key_takeaways": ["bullet", ...], "notes": [{{"index": <int>, "heading": "short heading", "note": "2-4 sentence note"}}]}}
 
-For each note:
+If kind is "lesson", for each note:
 - Explain the CONCEPT being taught at that moment, using the narration (the actual lesson — definitions, reasoning, formulas, steps).
 - Then explain what the on-screen visual/diagram shows and what it indicates or demonstrates.
 - Make it substantive and self-contained, like real revision notes — do NOT just say what appears on screen.
+- key_takeaways: 4-6 crisp bullets capturing the most important points of the whole video.
+
+If kind is "story", for each note:
+- Say plainly what happens in that part: who is there, what they say or do, and how it moves the story on. A short quote from the narration is fine.
+- Mention what is on screen only as part of the scene. No lessons, morals, "concepts" or analysis.
+- heading: what happens (e.g. "Ravi leaves for college"), not a topic or theme.
+- key_takeaways: 4-6 bullets with the main events in order.
+- title: what the video is about (e.g. "Vettaikaaran — first 7 minutes, scene by scene"), not a theme.
 
 Rules:
 - Provide EXACTLY ONE notes entry for EACH index above, reusing the same index integers. Do not merge or skip indices.
-- key_takeaways: 4-6 crisp bullets capturing the most important points of the whole video.
 - Output JSON only — no prose, no markdown fences."""
 
     def _ask(narration_cap: int):
@@ -798,6 +814,7 @@ Rules:
 
         return {
             "title": str(data.get("title") or "Study Notes").strip() or "Study Notes",
+            "kind": "story" if str(data.get("kind", "")).strip().lower() == "story" else "lesson",
             "key_takeaways": [str(k).strip() for k in (data.get("key_takeaways") or []) if str(k).strip()],
             "sections": sections,
         }

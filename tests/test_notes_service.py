@@ -294,3 +294,13 @@ def test_every_script_survives_in_the_pdf(tmp_path):
             # Arabic comes back as its joined (presentation) forms, which live in FB50-FEFF
             ok = ns._uses(text, ranges)
             assert ok, f"{name} text was dropped"
+
+
+def test_scene_notes_are_labelled_in_the_pdf():
+    import pytest
+    fitz = pytest.importorskip("fitz")
+    notes = {"kind": "story", "title": "Film — scene by scene", "key_takeaways": ["Ravi leaves"],
+             "sections": [{"timestamp": 0.0, "heading": "Ravi leaves", "note": "He boards the train."}]}
+    pdf = ns.build_study_notes_pdf(notes, {}, {"title": "Film", "video_id": "x"}, "Whole video")
+    text = "".join(p.get_text() for p in fitz.open(stream=pdf, filetype="pdf"))
+    assert "Scene notes" in text and "Main Events" in text and "Key Takeaways" not in text
