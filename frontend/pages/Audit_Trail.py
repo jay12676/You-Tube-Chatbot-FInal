@@ -89,12 +89,16 @@ tab_audit, tab_saved = st.tabs(["📜 Audit trail", f"💾 Saved videos ({len(ca
 # ───────────────────────────── audit trail ─────────────────────────────
 with tab_audit:
     by_kind = stats.get("by_kind", {})
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Total events", stats.get("total", 0))
+    c1, c2, c3, c4, c4b, c5, c6 = st.columns(7)
+    c1.metric("Total events", stats.get("total", 0),
+              help="Questions + Summaries + Transcribed + Saved copy used.")
     c2.metric("Questions", by_kind.get("chat", 0))
     c3.metric("Summaries", by_kind.get("summary", 0))
-    c4.metric("Saved copy used", by_kind.get("cache_hit", 0),
-              help="Times a video loaded instantly from its saved copy instead of being transcribed again.")
+    c4.metric("Transcribed", by_kind.get("transcribe", 0),
+              help="Times a video was processed from scratch (captions or Deepgram, plus Gemini) and "
+                   "saved — the first time it was opened, or when Re-transcribe was pressed.")
+    c4b.metric("Saved copy used", by_kind.get("cache_hit", 0),
+               help="Times a video loaded instantly from its saved copy instead of being transcribed again.")
     c5.metric("Avg answer time", f"{stats['avg_latency_ms'] / 1000:.1f}s" if stats.get("avg_latency_ms") else "—")
     c6.metric("Est. AI cost", f"${stats.get('cost_usd', 0):.4f}",
               help="Groq + Gemini + Deepgram, priced at their paid-plan list prices. On free tiers you pay "
