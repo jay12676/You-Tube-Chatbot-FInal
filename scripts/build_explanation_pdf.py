@@ -324,6 +324,8 @@ def build():
          "data/app.db               the database (created on first run, gitignored)\n"
          "assets/fonts/DejaVuSans.ttf   Unicode font bundled for PDFs (Latin etc.)\n"
          "assets/fonts/NotoSansDevanagari-*   Hindi fallback font + its OFL license\n"
+         "assets/fonts/NotoSans<Script>-*     Tamil, Arabic, Thai... fallback fonts\n"
+         "data/fonts/               Chinese/Japanese/Korean fonts, downloaded once\n"
          "downloads/                Temp audio/video (auto-deleted)\n"
          ".env                      Secret API keys (never committed)")
     h2(pdf, "Configuration: the .env file")
@@ -469,10 +471,13 @@ def build():
     body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual timestamp. "
               "build_study_notes_pdf: fpdf2 lays out the title, key takeaways, and one "
               "section per moment — heading, the matching screenshot, and the teaching note — using "
-              "the bundled Unicode font. Hindi/Devanagari text (DejaVu has no such glyphs) falls back to a "
-              "bundled Noto Sans Devanagari font, with text shaping (uharfbuzz) so joined letters "
-              "(conjuncts) and vowel signs render correctly; if the font or library is missing the PDF "
-              "still builds.")
+              "the bundled Unicode font. Text in other scripts (DejaVu has no such glyphs) falls back to "
+              "Noto Sans fonts: Devanagari (Hindi), Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu, "
+              "Kannada, Malayalam, Sinhala, Thai, Hebrew and Arabic are bundled (about 1.4 MB). "
+              "Chinese/Japanese and Korean fonts are big (about 8 MB and 4.6 MB), so they are "
+              "downloaded the first time they are needed and saved in data/fonts. The PDF only adds "
+              "the fonts its text actually uses, and text shaping (uharfbuzz) joins letters and lays "
+              "out right-to-left text. If a font or the download is missing, the PDF still builds.")
     body(pdf, "Two layout/quality details: (1) before drawing each section it measures the heading, "
               "the screenshot (from the image's real aspect ratio) and the first lines of the note, "
               "and starts a NEW PAGE if they won't fit together — otherwise a heading is stranded at "
@@ -927,8 +932,9 @@ def build():
        "export of that video (the Hindi title now appears intact); a regression test fails when the "
        "fix is switched off.")
     qa(pdf, "Any known limitations left?",
-       "Honest list: (1) the PDF font covers Latin and Devanagari only — other scripts (Tamil, "
-       "Arabic, CJK...) would still drop out; each would need its own fallback font. (2) Gemini's "
+       "Honest list: (1) the PDF covers Latin, Indian scripts, Sinhala, Thai, Arabic, Hebrew and "
+       "Chinese/Japanese/Korean; rarer scripts (Ethiopic, Khmer, Tibetan...) still drop out, "
+       "Arabic/Hebrew paragraphs are left-aligned, and Japanese uses Chinese-style glyphs. (2) Gemini's "
        "timestamps can be a second or two off, so a note may describe a neighbouring frame. "
        "(3) The no-caption path (audio + Deepgram) was not exercised end to end locally. "
        "(4) I verified the player swap to st.iframe headlessly (same sandboxed srcdoc iframe), but "
@@ -1091,6 +1097,16 @@ def build():
        "'17 calls', but each fact-checked summary is 2 requests to Groq, so it under-counted. "
        "Requests are now counted where they are made (a failed, rate-limited check included), "
        "and the top row got a 'Transcribed' box so the four count boxes add up to the total.")
+    qa(pdf, "Hindi worked in the PDF. What about Tamil, Arabic or Chinese?",
+       "They came out blank, for the same reason Hindi once did: no font had those letters. "
+       "Fix: one Noto Sans font per script — 12 small ones bundled (Tamil, Telugu, Kannada, "
+       "Malayalam, Bengali, Gujarati, Punjabi, Odia, Sinhala, Thai, Hebrew, Arabic) next to the "
+       "Hindi one. The Chinese/Japanese and Korean fonts are too big to bundle, so the app "
+       "downloads them once into data/fonts (first such export takes about 30-50 s, later ones "
+       "under 1 s); if the download fails the PDF is still made. The PDF only embeds fonts its "
+       "text uses, so English-only notes are unchanged (about 9 KB). Verified by rendering a "
+       "PDF in 17 languages — Arabic/Urdu letters joined and read right to left — plus tests "
+       "that every bundled font covers its script and that the download happens only once.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",
