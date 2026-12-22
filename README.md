@@ -83,8 +83,12 @@ GROQ_API_KEY=your_groq_api_key_here
 GEMINI_API_KEY=your_gemini_api_key_here     # optional — enables visual understanding
 ```
 
-> The repo bundles a Unicode font (`assets/fonts/DejaVuSans.ttf`) so the exported
-> PDF renders non-Latin transcripts. No extra setup needed.
+> **Fonts for the study-notes PDF.** The repo bundles DejaVu Sans (Latin, Greek, Cyrillic) and
+> Noto Sans fonts for Hindi, Bengali, Punjabi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam,
+> Sinhala, Thai, Hebrew and Arabic/Urdu, so those work with no setup. Chinese/Japanese and Korean
+> fonts are too big to bundle (about 8 MB and 4.6 MB): the **first** export that needs one
+> downloads it once (needs internet, about 30–50 s) into `data/fonts/`, and later exports reuse it.
+> If that download fails, the PDF is still made, but those characters are left blank.
 
 ---
 
@@ -151,6 +155,7 @@ project/
 ├── assets/
 │   └── fonts/                   # Unicode fonts bundled for multi-language PDFs
 ├── data/app.db                  # created on first run (gitignored — holds users' questions)
+├── data/fonts/                  # Chinese/Japanese/Korean PDF fonts, downloaded once (gitignored)
 ├── downloads/                   # Temporary audio/video files (auto-deleted)
 ├── requirements.txt
 ├── .env                         # API keys (never commit this)
@@ -168,7 +173,7 @@ project/
 4. Words appear one by one as the video plays
 5. Pause the video → click **Get AI Summary** → a summary that blends what was *said* and *shown* up to that point. If fact-check is on, statements the video does not support are removed and listed under the summary
 6. Ask questions in the chatbot → answers are grounded in both the transcript and the on-screen visuals, with clickable source times underneath
-7. Click **📄 Generate Study Notes PDF** (choose *whole video* or *up to pause*) → download a study pack of slide screenshots + teaching notes + key takeaways
+7. Click **📄 Generate Study Notes PDF** (choose *whole video* or *up to pause*) → download a study pack of slide screenshots + teaching notes + key takeaways. Screenshots are taken straight from YouTube's chunked (HLS) stream, 4 at a time, so only a few seconds of video are fetched per picture instead of the whole file (a 20-minute video: about 25 s instead of about 3 min); the full download is only a fallback. Each screenshot is taken at the second Gemini says best shows that moment, never past the pause point. Videos saved before this feature need one **🔄 Re-transcribe** to get those best seconds
 8. Resume the video — transcript continues, chat history is preserved
 
 **Saved copies:** the first transcription of a video is saved in `data/app.db`. Pasting the same link again (within 30 days) loads it in under a second, without calling YouTube, Deepgram, Gemini or Groq. If the visual analysis failed the first time (e.g. Gemini quota), it is retried at most once an hour. Click **🔄 Re-transcribe** to force a fresh copy.
@@ -221,6 +226,7 @@ project/
 | `APP_DB_PATH` | optional | Where the SQLite database lives (default `data/app.db`) |
 | `CACHE_TTL_DAYS` | optional | How long a saved transcript is reused (default `30`) |
 | `AUDIT_RETENTION_DAYS` | optional | How long audit history is kept (default `90`) |
+| `FONT_CACHE_DIR` | optional | Where downloaded Chinese/Japanese/Korean PDF fonts are kept (default `data/fonts`) |
 | `FACT_CHECK_EFFORT` | optional | Reasoning effort for the summary fact-check: `low`, `medium` or `high` (default `low`) |
 | `GROQ_PRICE_IN_PER_M` / `GROQ_PRICE_OUT_PER_M` | optional | USD per million input/output tokens, used only for the cost estimate (defaults `0.15` / `0.75`) |
 | `GEMINI_PRICE_IN_PER_M` / `GEMINI_PRICE_OUT_PER_M` | optional | Gemini Flash prices for the cost estimate (defaults `0.30` / `2.50`) |
