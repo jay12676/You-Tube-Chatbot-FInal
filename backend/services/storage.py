@@ -5,7 +5,9 @@ SQLite storage for the app: a transcript cache and an audit trail.
            timeline) it is saved, so pasting the same URL again loads instantly and
            spends no AI quota.
 * Audit  - every chat answer, summary, transcription and cache hit is logged with
-           its sources, model, latency, token counts and an estimated cost.
+           its sources, model, latency, token counts and an estimated cost. What each
+           outside service used is kept per service in the `usage` table: Groq and
+           Gemini tokens, Deepgram audio seconds (Deepgram bills by audio time, not tokens).
 
 One local file (data/app.db by default, git-ignored). Everything here is best-effort
 from the caller's side: main.py wraps these calls so a storage problem can never
@@ -27,10 +29,17 @@ CACHE_TTL_DAYS = float(os.getenv("CACHE_TTL_DAYS", "30"))            # saved tra
 AUDIT_RETENTION_DAYS = float(os.getenv("AUDIT_RETENTION_DAYS", "90"))  # audit rows older than this are purged
 VISUAL_RETRY_SECONDS = 3600   # if a saved video has NO visuals, retry Gemini at most once an hour
 
-# Rough Groq prices in USD per million tokens, used only for the "estimated cost"
-# column. Override with GROQ_PRICE_IN_PER_M / GROQ_PRICE_OUT_PER_M to match your plan.
-PRICE_IN_PER_M = float(os.getenv("GROQ_PRICE_IN_PER_M", "0.15"))
+# Rough paid-plan list prices, used only for the "estimated cost" figures (free tiers
+# cost nothing). Override them in backend/.env to match your plan.
+PRICE_IN_PER_M = float(os.getenv("GROQ_PRICE_IN_PER_M", "0.15"))      # Groq, USD per million tokens
 PRICE_OUT_PER_M = float(os.getenv("GROQ_PRICE_OUT_PER_M", "0.75"))
+GEMINI_PRICE_IN_PER_M = float(os.getenv("GEMINI_PRICE_IN_PER_M", "0.30"))    # Gemini Flash, incl. video input
+GEMINI_PRICE_OUT_PER_M = float(os.getenv("GEMINI_PRICE_OUT_PER_M", "2.50"))  # output incl. thinking tokens
+GEMINI_LITE_PRICE_IN_PER_M = float(os.getenv("GEMINI_LITE_PRICE_IN_PER_M", "0.10"))   # Flash-Lite models
+GEMINI_LITE_PRICE_OUT_PER_M = float(os.getenv("GEMINI_LITE_PRICE_OUT_PER_M", "0.40"))
+DEEPGRAM_PRICE_PER_MIN = float(os.getenv("DEEPGRAM_PRICE_PER_MIN", "0.0043"))  # Nova-2, per audio minute
+
+PROVIDERS = ("groq", "gemini", "deepgram")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -66,6 +75,22 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_video ON events(video_id);
+CREATE TABLE IF NOT EXISTS usage (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id      INTEGER,
+    provider      TEXT,
+    model         TEXT,
+    input_tokens  INTEGER,
+    output_tokens INTEGER,
+    audio_seconds REAL,
+    cost_usd      REAL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_event ON usage(event_id);
+-- Events logged before the usage table existed: their tokens were all Groq's.
+INSERT INTO usage (event_id, provider, model, input_tokens, output_tokens, cost_usd)
+    SELECT id, 'groq', model, prompt_tokens, completion_tokens, cost_usd FROM events
+    WHERE (COALESCE(prompt_tokens, 0) > 0 OR COALESCE(completion_tokens, 0) > 0)
+      AND id NOT IN (SELECT event_id FROM usage);
 """
 
 _ready_paths: set[str] = set()
@@ -176,17 +201,64 @@ def delete_video(video_id: str) -> bool:
 # ───────────────────────── audit trail ─────────────────────────
 
 def estimate_cost(prompt_tokens: int | None, completion_tokens: int | None) -> float:
-    """Estimated USD cost from token counts (see PRICE_* above)."""
+    """Estimated Groq USD cost from token counts (see PRICE_* above)."""
     return round(((prompt_tokens or 0) * PRICE_IN_PER_M + (completion_tokens or 0) * PRICE_OUT_PER_M) / 1_000_000, 6)
+
+
+def usage_cost(provider: str, input_tokens: int | None = None, output_tokens: int | None = None,
+               audio_seconds: float | None = None, model: str | None = None) -> float:
+    """Estimated USD cost of one service's usage (tokens for Groq/Gemini, audio time for Deepgram)."""
+    if provider == "deepgram":
+        return round((audio_seconds or 0) / 60 * DEEPGRAM_PRICE_PER_MIN, 6)
+    if provider == "gemini":
+        lite = "lite" in (model or "").lower()
+        p_in = GEMINI_LITE_PRICE_IN_PER_M if lite else GEMINI_PRICE_IN_PER_M
+        p_out = GEMINI_LITE_PRICE_OUT_PER_M if lite else GEMINI_PRICE_OUT_PER_M
+        return round(((input_tokens or 0) * p_in + (output_tokens or 0) * p_out) / 1_000_000, 6)
+    return estimate_cost(input_tokens, output_tokens)
+
+
+def _clean_usage(items: list | None) -> list[dict]:
+    """Keep only usage entries that actually used something."""
+    out = []
+    for u in items or []:
+        if not u or u.get("provider") not in PROVIDERS:
+            continue
+        i, o = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+        secs = float(u.get("audio_seconds") or 0)
+        if not (i or o or secs):
+            continue
+        out.append({"provider": u["provider"], "model": u.get("model"), "input_tokens": i or None,
+                    "output_tokens": o or None, "audio_seconds": secs or None,
+                    "cost_usd": usage_cost(u["provider"], i, o, secs, u.get("model"))})
+    return out
 
 
 def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
               video_title: str | None = None, question: str | None = None,
               answer: str | None = None, sources: list | None = None, model: str | None = None,
               latency_ms: int | None = None, prompt_tokens: int | None = None,
-              completion_tokens: int | None = None, extra: dict | None = None) -> int:
-    """Record one thing the AI/app did. Returns the new row id."""
-    cost = estimate_cost(prompt_tokens, completion_tokens) if (prompt_tokens or completion_tokens) else None
+              completion_tokens: int | None = None, extra: dict | None = None,
+              usage: list[dict] | None = None) -> int:
+    """
+    Record one thing the AI/app did. Returns the new row id.
+
+    `usage` lists what each outside service used, e.g.
+    [{"provider": "gemini", "model": "...", "input_tokens": 9000, "output_tokens": 800},
+     {"provider": "deepgram", "model": "nova-2", "audio_seconds": 312.5}].
+    Without it, prompt/completion tokens are taken to be Groq's (chat and summary).
+    The event's own token and cost columns hold the totals across services.
+    """
+    if usage is None and (prompt_tokens or completion_tokens):
+        usage = [{"provider": "groq", "model": model,
+                  "input_tokens": prompt_tokens, "output_tokens": completion_tokens}]
+    items = _clean_usage(usage)
+    if items:
+        prompt_tokens = sum(u["input_tokens"] or 0 for u in items) or None
+        completion_tokens = sum(u["output_tokens"] or 0 for u in items) or None
+        cost = round(sum(u["cost_usd"] for u in items), 6)
+    else:
+        cost = None
     with _connect() as conn:
         cur = conn.execute(
             """INSERT INTO events (ts, kind, sid, video_id, video_title, question, answer, sources,
@@ -197,14 +269,39 @@ def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
              model, latency_ms, prompt_tokens, completion_tokens, cost,
              json.dumps(extra, ensure_ascii=False) if extra is not None else None),
         )
-        return int(cur.lastrowid)
+        event_id = int(cur.lastrowid)
+        conn.executemany(
+            "INSERT INTO usage (event_id, provider, model, input_tokens, output_tokens, audio_seconds, cost_usd) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(event_id, u["provider"], u["model"], u["input_tokens"], u["output_tokens"],
+              u["audio_seconds"], u["cost_usd"]) for u in items],
+        )
+        return event_id
 
 
 def _event_row(r: sqlite3.Row) -> dict:
     d = dict(r)
     d["sources"] = _loads(d.get("sources"), None)
     d["extra"] = _loads(d.get("extra"), None)
+    d["usage"] = []
     return d
+
+
+def _attach_usage(conn, events: list[dict]) -> list[dict]:
+    """Fill each event's `usage` list (one entry per outside service it used)."""
+    if not events:
+        return events
+    by_id = {e["id"]: e for e in events}
+    ids = list(by_id)
+    for start in range(0, len(ids), 500):            # stay under SQLite's variable limit
+        chunk = ids[start:start + 500]
+        rows = conn.execute(
+            f"SELECT event_id, provider, model, input_tokens, output_tokens, audio_seconds, cost_usd "
+            f"FROM usage WHERE event_id IN ({','.join('?' * len(chunk))}) ORDER BY id", chunk).fetchall()
+        for r in rows:
+            u = dict(r)
+            by_id[u.pop("event_id")]["usage"].append(u)
+    return events
 
 
 def query_events(q: str | None = None, kind: str | None = None, video_id: str | None = None,
@@ -227,7 +324,7 @@ def query_events(q: str | None = None, kind: str | None = None, video_id: str | 
     sql += " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?"
     params += [max(1, min(int(limit), 1000)), max(0, int(offset))]
     with _connect() as conn:
-        return [_event_row(r) for r in conn.execute(sql, params).fetchall()]
+        return _attach_usage(conn, [_event_row(r) for r in conn.execute(sql, params).fetchall()])
 
 
 def event_stats(days: int = 30) -> dict:
@@ -238,9 +335,23 @@ def event_stats(days: int = 30) -> dict:
         by_kind = {r["kind"]: r["n"] for r in conn.execute(
             "SELECT kind, COUNT(*) AS n FROM events GROUP BY kind").fetchall()}
         agg = conn.execute(
-            "SELECT AVG(latency_ms) AS lat, COALESCE(SUM(prompt_tokens),0) AS pt, "
+            "SELECT COALESCE(SUM(prompt_tokens),0) AS pt, "
             "COALESCE(SUM(completion_tokens),0) AS ct, COALESCE(SUM(cost_usd),0) AS cost FROM events"
         ).fetchone()
+        # "Answer time" means chat answers and summaries — not video loads.
+        lat = conn.execute(
+            "SELECT AVG(latency_ms) FROM events WHERE kind IN ('chat', 'summary')").fetchone()[0]
+        by_provider = {p: {"calls": 0, "input_tokens": 0, "output_tokens": 0, "audio_seconds": 0.0,
+                           "cost_usd": 0.0} for p in PROVIDERS}
+        for r in conn.execute(
+                "SELECT provider, COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS i, "
+                "COALESCE(SUM(output_tokens),0) AS o, COALESCE(SUM(audio_seconds),0) AS secs, "
+                "COALESCE(SUM(cost_usd),0) AS cost FROM usage "
+                "WHERE event_id IN (SELECT id FROM events) GROUP BY provider").fetchall():
+            if r["provider"] in by_provider:
+                by_provider[r["provider"]] = {
+                    "calls": r["calls"], "input_tokens": int(r["i"]), "output_tokens": int(r["o"]),
+                    "audio_seconds": round(float(r["secs"]), 1), "cost_usd": round(float(r["cost"]), 4)}
         per_day = [dict(r) for r in conn.execute(
             "SELECT date(ts, 'unixepoch', 'localtime') AS day, kind, COUNT(*) AS count, "
             "AVG(latency_ms) AS avg_latency_ms FROM events WHERE ts >= ? "
@@ -248,10 +359,11 @@ def event_stats(days: int = 30) -> dict:
     return {
         "total": total,
         "by_kind": by_kind,
-        "avg_latency_ms": round(agg["lat"]) if agg["lat"] is not None else None,
+        "avg_latency_ms": round(lat) if lat is not None else None,
         "prompt_tokens": int(agg["pt"]),
         "completion_tokens": int(agg["ct"]),
         "cost_usd": round(float(agg["cost"]), 4),
+        "by_provider": by_provider,
         "per_day": per_day,
         "retention_days": AUDIT_RETENTION_DAYS,
         "cache_ttl_days": CACHE_TTL_DAYS,
@@ -260,6 +372,7 @@ def event_stats(days: int = 30) -> dict:
 
 def clear_events() -> int:
     with _connect() as conn:
+        conn.execute("DELETE FROM usage")
         return conn.execute("DELETE FROM events").rowcount
 
 
@@ -269,4 +382,6 @@ def purge_old_events(days: float | None = None) -> int:
     if not keep:
         return 0
     with _connect() as conn:
-        return conn.execute("DELETE FROM events WHERE ts < ?", (time.time() - keep * 86400,)).rowcount
+        cutoff = time.time() - keep * 86400
+        conn.execute("DELETE FROM usage WHERE event_id IN (SELECT id FROM events WHERE ts < ?)", (cutoff,))
+        return conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,)).rowcount

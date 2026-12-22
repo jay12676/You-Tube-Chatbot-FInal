@@ -94,3 +94,27 @@ def test_analyze_parses_successful_call(monkeypatch):
     assert len(out) == 1
     assert out[0]["label"] == "slide"
     assert out[0]["start"] == 3.0
+
+
+def test_gemini_token_usage_is_reported(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    resp = SimpleNamespace(usage_metadata=SimpleNamespace(
+        prompt_token_count=9000, candidates_token_count=400, thoughts_token_count=100))
+    usage = vs._gemini_usage(resp)
+    assert (usage["provider"], usage["input_tokens"], usage["output_tokens"]) == ("gemini", 9000, 500)
+    assert vs._gemini_usage(SimpleNamespace())["input_tokens"] == 0          # no usage reported
+
+    monkeypatch.setattr(vs, "_call_gemini", lambda url: ('[{"timestamp": "00:05", "label": "slide", '
+                                                          '"description": "d"}]', usage))
+    out = asyncio.run(vs.analyze_video_visuals_detailed("https://youtu.be/abc", 0))
+    assert len(out["segments"]) == 1 and out["usage"]["input_tokens"] == 9000
+    assert asyncio.run(vs.analyze_video_visuals("https://youtu.be/abc", 0)) == out["segments"]
+
+
+def test_deepgram_reports_audio_seconds():
+    from backend.services.deepgram_service import _parse_deepgram_result
+    res = _parse_deepgram_result({"metadata": {"duration": 312.5}, "results": {"channels": [
+        {"alternatives": [{"transcript": "hi", "words": [{"word": "hi", "start": 0.1, "end": 0.4}]}]}]}})
+    assert res["audio_seconds"] == 312.5

@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import re
+import time
 
 from dotenv import load_dotenv
 
@@ -120,10 +121,23 @@ def _parse_visual_response(raw: str) -> list[dict]:
     return segments
 
 
-def _call_gemini(youtube_url: str) -> str:
+def _gemini_usage(response) -> dict:
+    """Token counts Gemini reports for one call. Thinking tokens are billed as output."""
+    um = getattr(response, "usage_metadata", None)
+    return {
+        "provider": "gemini",
+        "model": VISION_MODEL,
+        "input_tokens": int(getattr(um, "prompt_token_count", None) or 0),
+        "output_tokens": int((getattr(um, "candidates_token_count", None) or 0)
+                             + (getattr(um, "thoughts_token_count", None) or 0)),
+    }
+
+
+def _call_gemini(youtube_url: str) -> tuple[str, dict]:
     """
-    Synchronous Gemini call. Sends the YouTube URL + prompt, returns raw text.
-    Isolated so tests can monkeypatch it. Raises on any API failure.
+    Synchronous Gemini call. Sends the YouTube URL + prompt, returns (raw text, usage).
+    Isolated so tests can monkeypatch it (a fake may return just the text).
+    Raises on any API failure.
     """
     from google import genai
     from google.genai import types
@@ -143,7 +157,7 @@ def _call_gemini(youtube_url: str) -> str:
             media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,
         ),
     )
-    return response.text or ""
+    return response.text or "", _gemini_usage(response)
 
 
 async def analyze_video_visuals(youtube_url: str, duration: int) -> list[dict]:
@@ -154,19 +168,36 @@ async def analyze_video_visuals(youtube_url: str, duration: int) -> list[dict]:
     Returns [] on any failure (missing key, unsupported video, API error) so the
     audio pipeline is never affected.
     """
+    return (await analyze_video_visuals_detailed(youtube_url, duration))["segments"]
+
+
+async def analyze_video_visuals_detailed(youtube_url: str, duration: int) -> dict:
+    """
+    Like analyze_video_visuals, plus what it cost:
+    {"segments": [...], "usage": {provider, model, input_tokens, output_tokens} | None,
+     "latency_ms": int}. usage is None when Gemini was never reached (no key, quota error).
+    """
+    started = time.perf_counter()
+
+    def done(segments, usage=None):
+        return {"segments": segments, "usage": usage,
+                "latency_ms": int((time.perf_counter() - started) * 1000)}
+
     if not os.getenv("GEMINI_API_KEY"):
         print("[Vision] GEMINI_API_KEY not set — skipping visual analysis")
-        return []
+        return done([])
     clean_url = _normalize_youtube_url(youtube_url)
     # Gemini regularly answers 503 "high demand" for a few seconds. Retry those
     # (only those — quota/429 and other errors fail fast) with a short backoff.
     delays = _RETRY_DELAYS
     for attempt in range(len(delays) + 1):
         try:
-            raw = await asyncio.to_thread(_call_gemini, clean_url)
+            res = await asyncio.to_thread(_call_gemini, clean_url)
+            raw, usage = res if isinstance(res, tuple) else (res, None)
             segments = _parse_visual_response(raw)
-            print(f"[Vision] Got {len(segments)} visual segments")
-            return segments
+            used = f" ({usage['input_tokens']:,} tokens in / {usage['output_tokens']:,} out)" if usage else ""
+            print(f"[Vision] Got {len(segments)} visual segments{used}")
+            return done(segments, usage)
         except Exception as e:  # noqa: BLE001 - vision must never break transcribe
             msg = str(e)
             transient = "503" in msg or "UNAVAILABLE" in msg
@@ -175,5 +206,5 @@ async def analyze_video_visuals(youtube_url: str, duration: int) -> list[dict]:
                 await asyncio.sleep(delays[attempt])
                 continue
             print(f"[Vision] Analysis failed ({type(e).__name__}: {e}) — continuing audio-only")
-            return []
-    return []
+            return done([])
+    return done([])

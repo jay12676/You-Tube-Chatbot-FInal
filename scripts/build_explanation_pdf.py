@@ -205,7 +205,8 @@ def build():
         "SAVED COPIES: a video is saved the first time; the same link loads instantly afterwards "
         "with no AI quota spent.",
         "AUDIT TRAIL: a page that logs every question, summary and video load — with answer "
-        "speed, token use and an estimated cost.",
+        "speed, what each AI service used (Groq and Gemini tokens, Deepgram audio minutes) and "
+        "an estimated cost.",
     ])
     h2(pdf, "Why is it different from YouTube's own AI?")
     body(pdf, "YouTube now has AI summaries and a chat tool, so we deliberately built things YouTube "
@@ -337,8 +338,8 @@ def build():
         "APP_DB_PATH, CACHE_TTL_DAYS (30), AUDIT_RETENTION_DAYS (90) — optional; where the "
         "database lives, how long saved copies are reused, how long history is kept.",
         "FACT_CHECK_EFFORT (low) — optional; how hard the model thinks during the fact-check.",
-        "GROQ_PRICE_IN_PER_M / GROQ_PRICE_OUT_PER_M — optional; prices used only for the "
-        "audit page's cost estimate.",
+        "GROQ_PRICE_*, GEMINI_PRICE_*, GEMINI_LITE_PRICE_*, DEEPGRAM_PRICE_PER_MIN — optional; "
+        "paid-plan list prices used only for the audit page's cost estimate.",
     ])
     body(pdf, "Why .env? So secrets stay out of the code and out of GitHub. .gitignore excludes it. "
               "A model name pinned in .env overrides the code default, so when a provider retires a "
@@ -477,9 +478,18 @@ def build():
               "language, the transcript (segments + words) and the visual moments, plus when it was "
               "saved and when visuals were last attempted. 'events' is the audit trail: kind "
               "(transcribe, cache_hit, summary, chat), session id, video, question, answer, sources, "
-              "model, latency, token counts and an estimated cost.")
+              "model, latency, token counts and an estimated cost. A third table, 'usage', keeps one "
+              "row per outside service an event used: provider (groq, gemini, deepgram), model, "
+              "tokens in/out, audio seconds and that service's estimated cost. The event's own "
+              "token and cost columns are the totals.")
     bullets(pdf, [
         "A new connection per call (safe with FastAPI's threads); the schema is created on first use.",
+        "Prices: Groq and Gemini per million tokens, Deepgram per audio MINUTE (it doesn't use "
+        "tokens). Gemini models with 'lite' in the name get the cheaper Flash-Lite price. All "
+        "prices are paid-plan estimates you can change in .env; free tiers cost nothing.",
+        "Upgrading an old database: when the usage table is first created, older events that "
+        "have tokens are copied into it as Groq (they could only have been Groq), and a re-run "
+        "never copies them twice.",
         "get_video ignores copies older than CACHE_TTL_DAYS (30).",
         "If a saved copy has NO visuals (e.g. Gemini quota was out), Gemini is retried — but at most "
         "once an hour, so a quota-less key isn't hammered on every load.",
@@ -538,10 +548,13 @@ def build():
         "listing what was removed (and anything flagged but kept).",
         "When a video comes from its saved copy, a note says '⚡ Loaded from your saved copy (saved "
         "X ago)' next to a 'Re-transcribe' button that forces a fresh run.",
-        "A link under the header opens pages/Audit_Trail.py: totals, average answer time, "
-        "estimated cost, charts per day, search/type/video filters, a table with CSV download, "
-        "one-event detail (sources + fact-check), a 'delete history' button behind a confirm box, "
-        "and a Saved videos tab with delete buttons.",
+        "A link under the header opens pages/Audit_Trail.py: totals, average answer time "
+        "(chat and summaries only), estimated cost, a 'What each AI service used' row (Groq "
+        "tokens, Gemini tokens, Deepgram minutes), charts per day, search/type/video filters, a "
+        "table with an 'AI used' and an 'Audio (min)' column and CSV download, one-event detail "
+        "(sources, fact-check, per-service usage), a 'delete history' button behind a confirm "
+        "box, and a Saved videos tab with delete buttons. Empty cells show '—', not 'None'; with "
+        "only one day of data the answer-time chart shows bars, since a line needs two points.",
         "The AI summary is rendered with native st.markdown (bold, nested bullets) and never as raw "
         "HTML, so model output can't inject markup. The video title is HTML-escaped too.",
         "If a playlist video fails to load, the error stays visible with a 'Skip → next in "
@@ -656,16 +669,21 @@ def build():
         "test_view_helpers.py — spoiler limits for the timeline and transcript, paragraph merging, "
         "HTML escaping, timestamped .txt output, the sources box, fact-check notes, 'saved X ago', "
         "and the localhost→127.0.0.1 rewrite.",
-        "test_storage.py — save/load, expiry, upsert, search escaping, stats, purge.",
+        "test_storage.py — save/load, expiry, upsert, search escaping, stats, purge, per-service "
+        "usage totals, Flash-Lite pricing, and the one-time Groq backfill of an old database.",
         "test_groq_sources_factcheck.py — the SOURCES marker in every format seen from the real "
         "model (own line, inline, bold), and the fact-check: removal, partial removal, flagged, "
         "retry on bad JSON, never raising.",
         "test_cache_audit_api.py — cache hit, refresh, expiry, the 1-hour visual retry, a broken "
-        "database not breaking transcribe, and the audit/cache endpoints.",
+        "database not breaking transcribe, the audit/cache endpoints, Gemini tokens logged on "
+        "transcribe, captions and saved copies logged as free, and Deepgram minutes when there "
+        "are no captions.",
+        "test_vision_service.py — also Gemini's reported token counts (thinking tokens count "
+        "as output), and Deepgram's reported audio length.",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "99 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
+    body(pdf, "107 tests pass (plus 1 optional PDF-text check that skips without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome (19 of 19 checks passed).")
 
@@ -884,7 +902,8 @@ def build():
        "the right time; headless Chrome can't play video, so watching it move is for a real "
        "browser. (7) The audit/cache DELETE endpoints have no login — fine on a backend bound to "
        "this computer, not if it were put online. (8) The cost on the audit page is an estimate "
-       "from list prices. Fixed since an earlier version of this list: music tags and the "
+       "from list prices; the Deepgram minutes path is covered by tests but was not run on a real "
+       "caption-less video (that would spend Deepgram credit). Fixed since an earlier version of this list: music tags and the "
        "deprecated components.html (see next answer).")
     qa(pdf, "What small polish items did you fix at the end?",
        "Three. (1) Captions contain non-speech tags like [♪♪♪], [Music] or the Hindi-language equivalent that "
@@ -1005,6 +1024,17 @@ def build():
        "source click I wrapped player.seekTo to record its calls (clicked 158, 217.27, 219.11 → "
        "seekTo received the same). 19 of 19 checks passed. I also looked at the screenshots, "
        "because passing checks don't prove the page looks right.")
+    qa(pdf, "The audit page only counted Groq tokens. Didn't transcribing use AI too?",
+       "Yes, and the page hid it. Groq (summaries, chat) was counted, but Gemini (the visual "
+       "timeline) and Deepgram (speech-to-text for videos without captions) weren't. Gemini "
+       "reports its token use on every response, so I now record it — thinking tokens count as "
+       "output. Deepgram has no tokens: it bills by minutes of audio, and its response says how "
+       "long the audio was, so I record minutes. Each event stores one usage row per service, and "
+       "the page shows a per-service breakdown. One real re-transcription of the Hindi test video: "
+       "Gemini used 105,903 tokens in and 1,550 out — more than all of that day's Groq use (about "
+       "55k in), because the video itself is the input. That first run also exposed a pricing "
+       "bug: the .env uses a Flash-Lite model, about 3× cheaper than Flash, so the estimate was "
+       "3× too high; prices now follow the model name.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",

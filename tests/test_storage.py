@@ -84,3 +84,53 @@ def test_retention_purges_old_rows_and_clear(monkeypatch):
     assert st.purge_old_events(90) == 1
     assert [e["question"] for e in st.query_events()] == ["old"]
     assert st.clear_events() == 1 and st.query_events() == []
+
+
+def test_usage_is_kept_per_service_and_totalled_on_the_event():
+    eid = st.log_event("transcribe", video_id="v1", usage=[
+        {"provider": "gemini", "model": "g", "input_tokens": 10_000, "output_tokens": 1_000},
+        {"provider": "deepgram", "model": "nova-2", "audio_seconds": 120},
+        {"provider": "gemini", "input_tokens": 0, "output_tokens": 0},       # nothing used: dropped
+    ])
+    ev = st.query_events()[0]
+    assert ev["id"] == eid and [u["provider"] for u in ev["usage"]] == ["gemini", "deepgram"]
+    assert ev["prompt_tokens"] == 10_000 and ev["completion_tokens"] == 1_000
+    expected = st.usage_cost("gemini", 10_000, 1_000) + 2 * st.DEEPGRAM_PRICE_PER_MIN
+    assert abs(ev["cost_usd"] - expected) < 1e-9
+
+    st.log_event("chat", prompt_tokens=100, completion_tokens=10, model="m")   # no usage: Groq
+    by = st.event_stats()["by_provider"]
+    assert by["groq"]["input_tokens"] == 100 and by["gemini"]["calls"] == 1
+    assert by["deepgram"]["audio_seconds"] == 120.0
+
+    st.clear_events()
+    assert st.event_stats()["by_provider"]["gemini"]["calls"] == 0
+
+
+def test_answer_time_ignores_video_loads():
+    st.log_event("chat", latency_ms=2000)
+    st.log_event("transcribe", latency_ms=60_000)
+    assert st.event_stats()["avg_latency_ms"] == 2000
+
+
+def test_old_events_get_their_groq_usage_backfilled(tmp_path, monkeypatch):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT,
+        sid TEXT, video_id TEXT, video_title TEXT, question TEXT, answer TEXT, sources TEXT, model TEXT,
+        latency_ms INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER, cost_usd REAL, extra TEXT);
+        INSERT INTO events (ts, kind, model, prompt_tokens, completion_tokens, cost_usd)
+        VALUES (1e10, 'chat', 'm', 500, 50, 0.001);""")
+    conn.commit(); conn.close()
+    monkeypatch.setattr(st, "DB_PATH", path)
+    st._ready_paths.discard(path)
+    assert st.event_stats()["by_provider"]["groq"]["input_tokens"] == 500
+    st._ready_paths.discard(path)                                   # running the schema again: no duplicate
+    assert st.event_stats()["by_provider"]["groq"]["calls"] == 1
+
+
+def test_gemini_lite_models_are_priced_lower():
+    full = st.usage_cost("gemini", 1_000_000, 0, model="gemini-flash-latest")
+    lite = st.usage_cost("gemini", 1_000_000, 0, model="gemini-flash-lite-latest")
+    assert full == st.GEMINI_PRICE_IN_PER_M and lite == st.GEMINI_LITE_PRICE_IN_PER_M and lite < full

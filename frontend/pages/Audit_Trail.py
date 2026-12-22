@@ -29,6 +29,41 @@ KIND_LABELS = {
     "cache_hit": "⚡ Saved copy used",
 }
 
+SERVICE_NAMES = {"groq": "Groq", "gemini": "Gemini", "deepgram": "Deepgram"}
+DASH = "—"
+
+
+def services_used(e: dict) -> str | None:
+    """Which outside services an event used, in plain words."""
+    names = [SERVICE_NAMES[u["provider"]] for u in e.get("usage") or [] if u.get("provider") in SERVICE_NAMES]
+    if names:
+        return " + ".join(dict.fromkeys(names))
+    if e["kind"] == "cache_hit":
+        return "none (saved copy)"
+    if e["kind"] == "transcribe" and (e.get("extra") or {}).get("transcript_source") == "captions":
+        return "YouTube captions (free)"
+    return None
+
+
+def audio_minutes(e: dict) -> float | None:
+    secs = sum(u.get("audio_seconds") or 0 for u in e.get("usage") or [])
+    return round(secs / 60, 1) if secs else None
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def usage_line(u: dict) -> str:
+    """One service's usage, e.g. 'Gemini (gemini-flash-latest): 9,120 tokens in / 812 out · $0.00477'."""
+    name = SERVICE_NAMES.get(u.get("provider"), u.get("provider"))
+    model = f" ({u['model']})" if u.get("model") else ""
+    if u.get("provider") == "deepgram":
+        amount = f"{(u.get('audio_seconds') or 0) / 60:.1f} min of audio"
+    else:
+        amount = f"{u.get('input_tokens') or 0:,} tokens in / {u.get('output_tokens') or 0:,} out"
+    return f"{name}{model}: {amount} · est. ${u.get('cost_usd') or 0:.5f}"
+
 
 def api(method: str, path: str, **kwargs):
     try:
@@ -62,11 +97,30 @@ with tab_audit:
               help="Times a video loaded instantly from its saved copy instead of being transcribed again.")
     c5.metric("Avg answer time", f"{stats['avg_latency_ms'] / 1000:.1f}s" if stats.get("avg_latency_ms") else "—")
     c6.metric("Est. AI cost", f"${stats.get('cost_usd', 0):.4f}",
-              help="Estimated from token counts. Set GROQ_PRICE_IN_PER_M / GROQ_PRICE_OUT_PER_M in backend/.env "
-                   "to match your plan's real prices.")
+              help="Groq + Gemini + Deepgram, priced at their paid-plan list prices. On free tiers you pay "
+                   "nothing. YouTube captions and saved copies are always free. Prices can be changed in "
+                   "backend/.env (GROQ_PRICE_*, GEMINI_PRICE_*, DEEPGRAM_PRICE_PER_MIN).")
+
+    st.markdown("**What each AI service used**")
+    prov = stats.get("by_provider") or {}
+    g, m, d = (prov.get(k) or {} for k in ("groq", "gemini", "deepgram"))
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Groq — summaries & chat", f"{g.get('input_tokens', 0) + g.get('output_tokens', 0):,} tokens",
+              help="Groq writes the summaries, fact-checks and chat answers.")
+    p1.caption(f"{g.get('input_tokens', 0):,} in / {g.get('output_tokens', 0):,} out · "
+               f"{plural(g.get('calls', 0), 'call')} · est. ${g.get('cost_usd', 0):.4f}")
+    p2.metric("Gemini — visual timeline", f"{m.get('input_tokens', 0) + m.get('output_tokens', 0):,} tokens",
+              help="Gemini watches the video to build the visual timeline. Most of its tokens are the video itself.")
+    p2.caption(f"{m.get('input_tokens', 0):,} in / {m.get('output_tokens', 0):,} out · "
+               f"{plural(m.get('calls', 0), 'call')} · est. ${m.get('cost_usd', 0):.4f}")
+    p3.metric("Deepgram — speech to text", f"{d.get('audio_seconds', 0) / 60:.1f} min of audio",
+              help="Deepgram is only used for videos without YouTube captions. It charges per minute of "
+                   "audio, not per token.")
+    p3.caption(f"{plural(d.get('calls', 0), 'video')} · est. ${d.get('cost_usd', 0):.4f}")
     st.caption(
-        f"{stats.get('prompt_tokens', 0):,} tokens sent · {stats.get('completion_tokens', 0):,} tokens received · "
-        f"history older than {int(stats.get('retention_days', 0))} days is deleted automatically."
+        "Videos with YouTube captions and videos loaded from a saved copy use no AI for the transcript. "
+        "Usage from before this was tracked shows Groq only. "
+        f"History older than {int(stats.get('retention_days', 0))} days is deleted automatically."
     )
 
     per_day = pd.DataFrame(stats.get("per_day", []))
@@ -85,7 +139,11 @@ with tab_audit:
             else:
                 lat = lat.pivot_table(index="day", columns="kind", values="avg_latency_ms", aggfunc="mean") / 1000
                 lat.columns = [KIND_LABELS.get(k, k) for k in lat.columns]
-                st.line_chart(lat)
+                if len(lat) < 2:
+                    # A line needs two days to draw; with one day, show bars instead.
+                    st.bar_chart(lat, stack=False)
+                else:
+                    st.line_chart(lat)
 
     st.divider()
     f1, f2, f3 = st.columns([3, 2, 3])
@@ -106,19 +164,29 @@ with tab_audit:
     if not events:
         st.info("Nothing here yet. Ask a question or get a summary and it will show up.")
     else:
+        def cell(value, fmt: str) -> str:
+            """A number as text, or a dash when there is nothing to show (instead of 'None')."""
+            return DASH if value is None else fmt.format(value)
+
         rows = [{
             "When": when(e["ts"]),
             "Type": KIND_LABELS.get(e["kind"], e["kind"]),
             "Video": e.get("video_title") or "",
             "Question": e.get("question") or "",
             "Answer": (e.get("answer") or "")[:140],
-            "Sources": len(e["sources"]) if e.get("sources") else 0,
-            "Time (s)": round(e["latency_ms"] / 1000, 1) if e.get("latency_ms") else None,
-            "Tokens": (e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) or None,
-            "Est. cost ($)": e.get("cost_usd"),
+            # Only chat answers have sources; other rows show a dash, not 0.
+            "Sources": cell(len(e.get("sources") or []) if e["kind"] == "chat" else None, "{}"),
+            "AI used": services_used(e) or DASH,
+            "Time (s)": cell(e["latency_ms"] / 1000 if e.get("latency_ms") is not None else None, "{:.1f}"),
+            "Tokens": cell((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) or None, "{:,}"),
+            "Audio (min)": cell(audio_minutes(e), "{:.1f}"),
+            "Est. cost ($)": cell(e.get("cost_usd"), "{:.4f}"),
         } for e in events]
         st.caption(f"Showing {len(events)} most recent events.")
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        right = st.column_config.TextColumn(alignment="right")
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True,
+                     column_config={c: right for c in ("Sources", "Time (s)", "Tokens", "Audio (min)",
+                                                       "Est. cost ($)")})
 
         full = pd.DataFrame([{
             "id": e["id"], "when": when(e["ts"]), "type": e["kind"], "video": e.get("video_title"),
@@ -126,6 +194,8 @@ with tab_audit:
             "sources": "; ".join(f"{s.get('time')} {s.get('text')}" for s in (e.get("sources") or [])),
             "model": e.get("model"), "latency_ms": e.get("latency_ms"),
             "prompt_tokens": e.get("prompt_tokens"), "completion_tokens": e.get("completion_tokens"),
+            "ai_used": services_used(e), "audio_minutes": audio_minutes(e),
+            "usage_detail": "; ".join(usage_line(u) for u in e.get("usage") or []),
             "est_cost_usd": e.get("cost_usd"),
         } for e in events])
         st.download_button("⬇️ Download this view (.csv)", full.to_csv(index=False).encode("utf-8-sig"),
@@ -154,11 +224,11 @@ with tab_audit:
                             f"{len(fc.get('removed') or [])} unsupported")
                 for r in fc.get("removed") or []:
                     st.markdown(f"- ~~{r.get('claim', '')}~~ — {r.get('reason', '')}")
-            st.caption(
-                f"Model: {pick.get('model') or '—'} · answer time: "
-                f"{(pick.get('latency_ms') or 0) / 1000:.1f}s · tokens: {pick.get('prompt_tokens') or 0:,} in / "
-                f"{pick.get('completion_tokens') or 0:,} out · est. cost: ${pick.get('cost_usd') or 0:.5f}"
-            )
+            took = f"{pick['latency_ms'] / 1000:.1f}s" if pick.get("latency_ms") is not None else DASH
+            st.markdown(f"**AI used:** {services_used(pick) or DASH} · **time:** {took} · "
+                        f"**est. cost:** ${pick.get('cost_usd') or 0:.5f}")
+            for u in pick.get("usage") or []:
+                st.caption("• " + usage_line(u))
 
     with st.expander("🗑️ Delete the whole history"):
         st.caption("This removes the audit trail only. Saved videos are kept.")

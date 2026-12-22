@@ -14,9 +14,10 @@ def test_transcribe_includes_visual_segments(monkeypatch):
     })
 
     async def fake_vision(url, duration):
-        return [{"start": 2.0, "end": 4.0, "label": "slide", "description": "Intro"}]
+        return {"segments": [{"start": 2.0, "end": 4.0, "label": "slide", "description": "Intro"}],
+                "usage": None, "latency_ms": 1}
 
-    monkeypatch.setattr(main, "analyze_video_visuals", fake_vision)
+    monkeypatch.setattr(main, "analyze_video_visuals_detailed", fake_vision)
 
     r = client.post("/api/transcribe", json={"url": "https://youtu.be/vid123"})
     assert r.status_code == 200

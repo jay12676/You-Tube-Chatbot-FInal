@@ -173,7 +173,7 @@ project/
 
 **Saved copies:** the first transcription of a video is saved in `data/app.db`. Pasting the same link again (within 30 days) loads it in under a second, without calling YouTube, Deepgram, Gemini or Groq. If the visual analysis failed the first time (e.g. Gemini quota), it is retried at most once an hour. Click **🔄 Re-transcribe** to force a fresh copy.
 
-**Audit trail:** open **📜 Audit trail & saved videos** under the page header. Each video load, saved-copy load, summary and question is logged with its answer time, token counts and an estimated cost (based on Groq's list prices — an estimate, not a bill). History older than 90 days is deleted automatically.
+**Audit trail:** open **📜 Audit trail & saved videos** under the page header. Each video load, saved-copy load, summary and question is logged with its time and what each AI service used — Groq tokens (summaries, chat), Gemini tokens (visual timeline) and Deepgram audio minutes (videos without captions) — plus an estimated cost at paid-plan list prices (an estimate, not a bill; free tiers cost nothing). History older than 90 days is deleted automatically.
 
 > **Limits:** the fact-check is a second opinion, not a guarantee — it catches some unsupported statements but not all, and results can vary between runs. The audit and cache `DELETE` endpoints have no authentication; that is fine while the backend runs only on your own computer, but add auth before exposing it.
 
@@ -222,5 +222,8 @@ project/
 | `AUDIT_RETENTION_DAYS` | optional | How long audit history is kept (default `90`) |
 | `FACT_CHECK_EFFORT` | optional | Reasoning effort for the summary fact-check: `low`, `medium` or `high` (default `low`) |
 | `GROQ_PRICE_IN_PER_M` / `GROQ_PRICE_OUT_PER_M` | optional | USD per million input/output tokens, used only for the cost estimate (defaults `0.15` / `0.75`) |
+| `GEMINI_PRICE_IN_PER_M` / `GEMINI_PRICE_OUT_PER_M` | optional | Gemini Flash prices for the cost estimate (defaults `0.30` / `2.50`) |
+| `GEMINI_LITE_PRICE_IN_PER_M` / `GEMINI_LITE_PRICE_OUT_PER_M` | optional | Used instead when the vision model name contains `lite` (defaults `0.10` / `0.40`) |
+| `DEEPGRAM_PRICE_PER_MIN` | optional | Deepgram price per audio minute for the cost estimate (default `0.0043`) — Deepgram bills by audio time, not tokens |
 
 > **Free-tier note:** Gemini's free tier allows ~20 vision requests/day **per model**. If you hit the limit, switch `GEMINI_VISION_MODEL` (e.g. `gemini-flash-lite-latest`) for a fresh quota, or the app falls back to audio-only. Groq's free tier caps tokens/minute; study-notes requests are sized to stay within it.

@@ -141,11 +141,17 @@ def _parse_deepgram_result(result: dict) -> dict:
         if w.get("word", "").strip()
     ]
 
+    # Deepgram bills by audio length; it reports the length it processed.
+    audio_seconds = float((result.get("metadata") or {}).get("duration") or 0.0)
+    if not audio_seconds and words:
+        audio_seconds = float(words[-1]["end"])
+
     return {
         "segments": segments,
         "words": words,
         "full_text": full_text,
         "detected_language": detected_language,
+        "audio_seconds": audio_seconds,
     }
 
 
@@ -263,6 +269,7 @@ async def transcribe_audio(audio_path: str) -> dict:
             "words":    [{"word": str, "start": float, "end": float}, ...],
             "full_text": str,
             "detected_language": str,
+            "audio_seconds": float,   # audio Deepgram processed (it bills per minute)
         }
     """
     api_key = os.getenv("DEEPGRAM_API_KEY")
@@ -301,6 +308,7 @@ async def transcribe_audio(audio_path: str) -> dict:
     merged_words: list[dict] = []
     merged_texts: list[str] = []
     detected_language = "en"
+    audio_seconds = 0.0
 
     for (_, offset), res in zip(chunks, chunk_results):
         for seg in res["segments"]:
@@ -319,6 +327,7 @@ async def transcribe_audio(audio_path: str) -> dict:
             merged_texts.append(res["full_text"])
         if res["detected_language"] not in ("en", ""):
             detected_language = res["detected_language"]
+        audio_seconds += res.get("audio_seconds") or 0.0
 
     merged_segments.sort(key=lambda s: s["start"])
     merged_words.sort(key=lambda w: w["start"])
@@ -333,4 +342,5 @@ async def transcribe_audio(audio_path: str) -> dict:
         "words": merged_words,
         "full_text": full_text,
         "detected_language": detected_language,
+        "audio_seconds": audio_seconds,
     }

@@ -27,11 +27,12 @@ def _fake_pipeline(monkeypatch, visuals=(VISUAL,)):
 
     async def vision(url, duration):
         calls["vision"] += 1
-        return list(visuals)
+        return {"segments": list(visuals), "latency_ms": 5,
+                "usage": {"provider": "gemini", "model": "gemini-x", "input_tokens": 9000, "output_tokens": 500}}
 
     monkeypatch.setattr(main, "extract_video_info", info)
     monkeypatch.setattr(main, "get_youtube_captions", captions)
-    monkeypatch.setattr(main, "analyze_video_visuals", vision)
+    monkeypatch.setattr(main, "analyze_video_visuals_detailed", vision)
     return calls
 
 
@@ -130,3 +131,35 @@ def test_cache_endpoints_list_and_forget(monkeypatch):
     assert client.delete(f"/api/cache/{VID}").json() == {"deleted": True}
     assert client.get("/api/cache").json()["videos"] == []
     assert client.delete(f"/api/cache/{VID}").json() == {"deleted": False}
+
+
+def test_transcribe_logs_gemini_tokens_and_captions_are_free(monkeypatch):
+    _fake_pipeline(monkeypatch)
+    client.post("/api/transcribe", json={"url": URL})
+    ev = storage.query_events(kind="transcribe")[0]
+    assert [u["provider"] for u in ev["usage"]] == ["gemini"]          # captions: no Deepgram row
+    assert ev["prompt_tokens"] == 9000 and ev["completion_tokens"] == 500
+    assert ev["cost_usd"] == storage.usage_cost("gemini", 9000, 500, model="gemini-x") and ev["latency_ms"] is not None
+    assert ev["extra"]["transcript_source"] == "captions"
+
+    client.post("/api/transcribe", json={"url": URL})                # saved copy: nothing used
+    hit = storage.query_events(kind="cache_hit")[0]
+    assert hit["usage"] == [] and hit["cost_usd"] is None
+
+
+def test_deepgram_minutes_are_logged_when_there_are_no_captions(monkeypatch):
+    _fake_pipeline(monkeypatch)
+    monkeypatch.setattr(main, "get_youtube_captions", lambda vid: None)
+    monkeypatch.setattr(main, "download_audio", lambda url, vid: "missing-audio.m4a")
+
+    async def deepgram(path):
+        return {"segments": [{"text": "hello", "start": 0.0, "end": 1.0}], "words": [],
+                "full_text": "hello", "detected_language": "en", "audio_seconds": 600.0}
+
+    monkeypatch.setattr(main, "transcribe_audio", deepgram)
+    assert client.post("/api/transcribe", json={"url": URL}).status_code == 200
+    ev = storage.query_events(kind="transcribe")[0]
+    dg = next(u for u in ev["usage"] if u["provider"] == "deepgram")
+    assert dg["audio_seconds"] == 600.0 and abs(dg["cost_usd"] - 10 * storage.DEEPGRAM_PRICE_PER_MIN) < 1e-9
+    stats = storage.event_stats()["by_provider"]
+    assert stats["deepgram"]["audio_seconds"] == 600.0 and stats["gemini"]["input_tokens"] == 9000

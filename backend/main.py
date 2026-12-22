@@ -33,7 +33,7 @@ from backend.services.groq_service import (
     summarize_with_check, chat_with_sources, generate_study_notes,
 )
 from backend.services import storage
-from backend.services.vision_service import analyze_video_visuals
+from backend.services.vision_service import analyze_video_visuals_detailed
 from backend.services.notes_service import extract_frames, build_study_notes_pdf
 
 # Load environment variables from backend/.env
@@ -225,7 +225,7 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
 
     if transcript_result:
         print(f"[API] YouTube captions found: {len(transcript_result['segments'])} segments")
-        return transcript_result
+        return {**transcript_result, "source": "captions"}
 
     print("[API] No YouTube captions — falling back to Deepgram...")
     audio_path = await asyncio.to_thread(download_audio, url, video_info["id"])
@@ -244,22 +244,39 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
 
     print(f"[API] Deepgram transcription: {len(transcript_result['segments'])} segments, "
           f"{len(transcript_result.get('words', []))} words")
-    return transcript_result
+    return {**transcript_result, "source": "deepgram"}
+
+
+def _transcribe_usage(transcript_result: dict, vision: dict | None) -> list[dict]:
+    """What the outside services used for one transcription (captions are free)."""
+    usage = []
+    if transcript_result.get("source") == "deepgram":
+        usage.append({"provider": "deepgram", "model": os.getenv("DEEPGRAM_MODEL", "nova-2"),
+                      "audio_seconds": transcript_result.get("audio_seconds") or 0.0})
+    if vision and vision.get("usage"):
+        usage.append(vision["usage"])
+    return usage
 
 
 async def _serve_cached(request: TranscribeRequest, cached: dict) -> TranscriptResponse:
     """Build the response from a saved copy, retrying Gemini only if it had found nothing."""
+    started = time.perf_counter()
     visuals = cached["visuals"]
+    vision = None
     if not visuals and time.time() - cached["visuals_tried_at"] > storage.VISUAL_RETRY_SECONDS:
         try:
-            visuals = await analyze_video_visuals(request.url, 0)
+            vision = await analyze_video_visuals_detailed(request.url, 0)
+            visuals = vision["segments"]
         except Exception as e:  # noqa: BLE001 - visuals are best-effort
             print(f"[API] Visual retry failed ({type(e).__name__}: {e})")
             visuals = []
         _safe(storage.update_visuals, cached["video_id"], visuals)   # also records the attempt time
 
     _audit("cache_hit", sid=request.sid, video_id=cached["video_id"], video_title=cached["title"],
-           extra={"segments": len(cached["segments"]), "visuals": len(visuals)})
+           latency_ms=int((time.perf_counter() - started) * 1000),
+           usage=[vision["usage"]] if vision and vision.get("usage") else None,
+           extra={"segments": len(cached["segments"]), "visuals": len(visuals),
+                  "visual_retry": vision is not None})
     print(f"[API] Served '{cached['title']}' from the saved copy ({len(cached['segments'])} segments)")
     return TranscriptResponse(
         video_id=cached["video_id"],
@@ -295,7 +312,8 @@ async def transcribe_video(request: TranscribeRequest):
         # Step 1: Kick off visual analysis immediately — it only needs the URL,
         # not the metadata, so it overlaps the (blocking) metadata + audio work.
         print(f"[API] Loading video: {request.url}")
-        vision_task = asyncio.create_task(analyze_video_visuals(request.url, 0))
+        started = time.perf_counter()
+        vision_task = asyncio.create_task(analyze_video_visuals_detailed(request.url, 0))
 
         # Step 2: Extract metadata + run the audio transcript pipeline.
         try:
@@ -307,7 +325,8 @@ async def transcribe_video(request: TranscribeRequest):
             raise
 
         # Step 3: Collect the visual analysis (already running in parallel).
-        visual_segments = await vision_task
+        vision = await vision_task
+        visual_segments = vision["segments"]
 
         # Step 4: Save a copy so the next visit to this video is instant.
         if transcript_result["segments"] or visual_segments:
@@ -319,8 +338,11 @@ async def transcribe_video(request: TranscribeRequest):
                 words=transcript_result.get("words", []), visuals=visual_segments,
             )
         _audit("transcribe", sid=request.sid, video_id=video_info["id"], video_title=video_info["title"],
+               latency_ms=int((time.perf_counter() - started) * 1000),
+               usage=_transcribe_usage(transcript_result, vision),
                extra={"segments": len(transcript_result["segments"]), "visuals": len(visual_segments),
-                      "language": transcript_result["detected_language"], "refresh": request.refresh})
+                      "language": transcript_result["detected_language"], "refresh": request.refresh,
+                      "transcript_source": transcript_result.get("source")})
 
         # Step 5: Return combined response
         return TranscriptResponse(
