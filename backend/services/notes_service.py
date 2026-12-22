@@ -110,47 +110,66 @@ def _dedupe_and_cap(timestamps: list, max_frames: int = 40) -> list:
     return kept
 
 
-def extract_frames(video_path: str, timestamps: list, out_dir: str, max_frames: int = 40) -> dict:
+_FRAME_WORKERS = 4         # screenshots grabbed at the same time
+_GRAB_TIMEOUT_S = 45      # per screenshot; a stream chunk is sometimes slow to arrive
+
+
+def extract_frames(video_path: str, timestamps: list, out_dir: str, max_frames: int = 40,
+                   seek_at: dict | None = None) -> dict:
     """
-    Grab one JPG per (deduped/capped) timestamp via ffmpeg.
-    Returns {timestamp: jpg_path}. Failures are skipped silently.
+    Grab one JPG per (deduped/capped) timestamp via ffmpeg. `video_path` may be a
+    local file or a stream URL (ffmpeg then fetches only the chunks it needs).
+
+    seek_at maps a moment's timestamp to the second to actually photograph (the
+    point that best shows what the moment describes); otherwise the timestamp
+    itself is used. Returns {timestamp: jpg_path}. Failures are skipped silently.
     """
     os.makedirs(out_dir, exist_ok=True)
-    frames: dict[float, str] = {}
+    seek_at = seek_at or {}
     wanted = _dedupe_and_cap(timestamps, max_frames)
     if len(timestamps) > len(wanted):
         print(f"[Notes] {len(timestamps)} visual moments → {len(wanted)} frames (deduped/capped)")
 
     def grab(seek: float, path: str) -> bool:
         subprocess.run(
-            ["ffmpeg", "-y", "-ss", str(seek), "-i", video_path,
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(seek), "-i", video_path,
              "-frames:v", "1", "-q:v", "3", path],
-            capture_output=True, timeout=30,
+            capture_output=True, timeout=_GRAB_TIMEOUT_S,
         )
         return os.path.exists(path) and os.path.getsize(path) > 0
 
-    for i, t in enumerate(wanted):
+    def one(i: int, t: float) -> str | None:
         try:
             # A frame can be solid black/white (a fade-in at 0:00, a cut). If so,
             # look a little later for a real picture; if none is found, keep the
             # first frame we got rather than leave the section without an image.
+            base = float(seek_at.get(t, t))
             chosen = None
             first_ok = None
             for k, offset in enumerate((0.0,) + _BLANK_RETRY_OFFSETS):
                 path = os.path.join(out_dir, f"frame_{i:03d}_{k}.jpg")
-                if not grab(t + offset, path):
+                try:
+                    ok = grab(base + offset, path)
+                except subprocess.TimeoutExpired:
+                    # The stream is stalling — more tries would only wait longer.
+                    print(f"[Notes] screenshot at {base + offset:.1f}s timed out")
+                    break
+                if not ok:
                     continue
                 if first_ok is None:
                     first_ok = path
                 if not _is_blank(path):
                     chosen = path
                     break
-            chosen = chosen or first_ok
-            if chosen:
-                frames[t] = chosen
+            return chosen or first_ok
         except Exception as e:  # noqa: BLE001 - screenshots are best-effort
             print(f"[Notes] frame at {t}s failed: {e}")
-    return frames
+            return None
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=_FRAME_WORKERS) as pool:
+        paths = list(pool.map(one, range(len(wanted)), wanted))
+    return {t: p for t, p in zip(wanted, paths) if p}
 
 
 def _nearest_frame(frames: dict, ts: float, tol: float = 2.5) -> str | None:

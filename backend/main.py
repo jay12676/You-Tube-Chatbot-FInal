@@ -26,6 +26,7 @@ if sys.stderr.encoding != 'utf-8':
 
 from backend.services.youtube_service import (
     extract_video_info, download_audio, download_video, extract_playlist_info, extract_video_id,
+    get_frame_stream_url,
 )
 from backend.services.deepgram_service import transcribe_audio
 from backend.services.caption_service import get_youtube_captions
@@ -103,6 +104,7 @@ class VisualSegment(BaseModel):
     end: float
     label: str
     description: str
+    frame: float | None = None           # the second that best shows `description`
 
 
 class TranscriptResponse(BaseModel):
@@ -533,13 +535,34 @@ async def export_notes(request: ExportNotesRequest):
     tmp_dir = tempfile.mkdtemp(prefix="notes_frames_")
     state: dict = {"video_path": None}
 
+    # Photograph each moment at the second that best shows its description, when the
+    # visual analysis gave one; never past the pause point (that would be a spoiler).
+    seek_at: dict[float, float] = {}
+    for v in scoped_visuals:
+        f = v.get("frame")
+        if isinstance(f, (int, float)) and (pause is None or f <= pause):
+            seek_at[float(v["start"])] = float(f)
+
     async def _build_frames() -> dict:
         if not timestamps:
             return {}
         try:
+            # Fast path: grab only the stream chunks around each screenshot.
+            stream = await asyncio.to_thread(get_frame_stream_url, video_info["id"])
+            if stream:
+                frames = await asyncio.to_thread(
+                    extract_frames, stream, timestamps, tmp_dir, seek_at=seek_at
+                )
+                if len(frames) * 2 >= len(timestamps):
+                    return frames
+                print(f"[API] Only {len(frames)}/{len(timestamps)} screenshots from the stream "
+                      "— downloading the video instead")
+            # Slow path: download the whole (≤480p) video, then grab frames from it.
             vp = await asyncio.to_thread(download_video, request.url, video_info["id"])
             state["video_path"] = vp
-            return await asyncio.to_thread(extract_frames, vp, timestamps, tmp_dir)
+            return await asyncio.to_thread(
+                extract_frames, vp, timestamps, os.path.join(tmp_dir, "file"), seek_at=seek_at
+            )
         except Exception as e:  # noqa: BLE001 - screenshots are best-effort
             print(f"[API] Study-notes screenshots unavailable ({type(e).__name__}: {e}) — text-only")
             return {}

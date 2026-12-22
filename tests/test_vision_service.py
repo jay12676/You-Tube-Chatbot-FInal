@@ -118,3 +118,13 @@ def test_deepgram_reports_audio_seconds():
     res = _parse_deepgram_result({"metadata": {"duration": 312.5}, "results": {"channels": [
         {"alternatives": [{"transcript": "hi", "words": [{"word": "hi", "start": 0.1, "end": 0.4}]}]}]}})
     assert res["audio_seconds"] == 312.5
+
+
+def test_parse_keeps_the_best_frame_only_inside_the_moment():
+    raw = ('[{"timestamp": "01:00", "end": "02:00", "frame": "01:30", "label": "scene", "description": "a"},'
+           ' {"timestamp": "03:00", "end": "03:20", "frame": "05:00", "label": "scene", "description": "b"},'
+           ' {"timestamp": "04:00", "end": "04:10", "label": "slide", "description": "c"}]')
+    out = vs._parse_visual_response(raw)
+    assert out[0]["frame"] == 90.0
+    assert "frame" not in out[1]        # outside its own moment → ignored
+    assert "frame" not in out[2]        # not given (e.g. older saved analyses)

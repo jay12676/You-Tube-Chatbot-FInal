@@ -23,7 +23,7 @@ def test_transcribe_includes_visual_segments(monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert body["visual_segments"] == [
-        {"start": 2.0, "end": 4.0, "label": "slide", "description": "Intro"}
+        {"start": 2.0, "end": 4.0, "label": "slide", "description": "Intro", "frame": None}
     ]
 
 

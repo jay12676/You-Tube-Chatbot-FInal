@@ -110,6 +110,38 @@ def test_extract_frames_retries_a_black_frame_later(monkeypatch, tmp_path):
     assert ns._is_blank(frames[0.0]) is False
 
 
+def test_extract_frames_photographs_the_best_second_but_keys_by_moment(monkeypatch, tmp_path):
+    seeks = []
+
+    def fake_run(cmd, **kwargs):
+        seeks.append(float(cmd[cmd.index("-ss") + 1]))
+        _make_png(cmd[-1], gradient=True)
+
+        class R: pass
+        return R()
+
+    monkeypatch.setattr(ns.subprocess, "run", fake_run)
+    frames = ns.extract_frames("https://stream/x.m3u8", [10.0, 100.0], str(tmp_path),
+                               seek_at={10.0: 42.0})
+    assert sorted(seeks) == [42.0, 100.0]
+    assert sorted(frames) == [10.0, 100.0]
+
+
+def test_a_stalled_stream_does_not_lose_the_frame_already_grabbed(monkeypatch, tmp_path):
+    def fake_run(cmd, **kwargs):
+        seek = float(cmd[cmd.index("-ss") + 1])
+        if seek >= 6.0:
+            raise ns.subprocess.TimeoutExpired(cmd, 45)
+        _make_png(cmd[-1], color=(0, 0, 0))     # blank → it would retry later
+
+        class R: pass
+        return R()
+
+    monkeypatch.setattr(ns.subprocess, "run", fake_run)
+    frames = ns.extract_frames("https://stream/x.m3u8", [5.0], str(tmp_path))
+    assert 5.0 in frames and os.path.exists(frames[5.0])
+
+
 def test_extract_frames_keeps_original_when_every_try_is_blank(monkeypatch, tmp_path):
     def fake_run(cmd, **kwargs):
         _make_png(cmd[-1], color=(0, 0, 0))

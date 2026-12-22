@@ -183,6 +183,36 @@ def download_video(url: str, video_id: str) -> str:
         return downloaded_path
 
 
+def get_frame_stream_url(video_id: str) -> str | None:
+    """
+    Address of the video's HLS stream (≤480p) for study-notes screenshots.
+
+    HLS splits the video into chunks of a few seconds, so ffmpeg can fetch just the
+    chunk around each screenshot instead of downloading the whole video (a 20-minute
+    video: ~20 s instead of ~2.5 min). None when there is no such stream or the
+    lookup fails — the caller then falls back to download_video.
+    """
+    clean_url = f"https://www.youtube.com/watch?v={video_id}"
+    ydl_opts = {
+        'format': 'bv*[height<=480][protocol^=m3u8]/b[height<=480][protocol^=m3u8]',
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'extractor_args': {'youtube': {'player_client': ['android_music', 'mediaconnect']}},
+        **_get_ydl_auth_opts(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(clean_url, download=False)
+    except Exception as e:  # noqa: BLE001 - caller falls back to a full download
+        print(f"[YouTube] No chunked stream for screenshots ({type(e).__name__}: {e})")
+        return None
+    url = (info or {}).get('url')
+    if url and str(info.get('protocol', '')).startswith('m3u8'):
+        return url
+    return None
+
+
 def extract_playlist_info(url: str) -> dict:
     """
     Extract metadata for every video in a YouTube playlist.

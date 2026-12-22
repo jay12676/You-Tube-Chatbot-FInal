@@ -83,3 +83,23 @@ def test_unloadable_playlist_error_is_accurate(monkeypatch):
     assert "radio" not in str(normal.value).lower() and "public" in str(normal.value)
     with pytest.raises(ValueError, match="auto-mix/radio"):
         ys.extract_playlist_info("https://www.youtube.com/watch?v=aaaaaaaaaaa&list=RDaaaaaaaaaaa")
+
+
+# ── chunked stream for study-notes screenshots ───────────────────────────────
+
+def test_frame_stream_url_returns_the_hls_address(monkeypatch):
+    monkeypatch.setattr(ys.yt_dlp, "YoutubeDL", _fake_ydl(
+        {"url": "https://manifest/x.m3u8", "protocol": "m3u8_native"}))
+    assert ys.get_frame_stream_url("vid123") == "https://manifest/x.m3u8"
+
+
+def test_frame_stream_url_is_none_for_a_plain_file_or_an_error(monkeypatch):
+    monkeypatch.setattr(ys.yt_dlp, "YoutubeDL", _fake_ydl(
+        {"url": "https://x/v.mp4", "protocol": "https"}))
+    assert ys.get_frame_stream_url("vid123") is None
+
+    class Boom:
+        def __init__(self, opts):
+            raise RuntimeError("blocked")
+    monkeypatch.setattr(ys.yt_dlp, "YoutubeDL", Boom)
+    assert ys.get_frame_stream_url("vid123") is None

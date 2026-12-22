@@ -26,9 +26,12 @@ _PROMPT = (
     "important on-screen text, code, and notable demonstrations or scenes. "
     "Do NOT report every second — only when the visible content meaningfully changes.\n\n"
     "Return ONLY a JSON array (no prose, no markdown fences). Each element:\n"
-    '{"timestamp": "MM:SS", "end": "MM:SS", '
+    '{"timestamp": "MM:SS", "end": "MM:SS", "frame": "MM:SS", '
     '"label": "slide|diagram|chart|text|code|demo|scene", '
     '"description": "one concise sentence about what is shown"}\n'
+    '"frame" is the single moment between "timestamp" and "end" where what you describe '
+    "is most clearly visible — a screenshot is taken there, so it must match the "
+    "description.\n"
     "Use HH:MM:SS only if the video is over an hour. If nothing visual is "
     "worth noting, return []."
 )
@@ -111,12 +114,17 @@ def _parse_visual_response(raw: str) -> list[dict]:
         end = _ts_to_seconds(row.get("end", "")) or start
         if end < start:
             end = start
-        segments.append({
+        seg = {
             "start": start,
             "end": end,
             "label": str(row.get("label", "scene")).strip() or "scene",
             "description": str(row.get("description", "")).strip(),
-        })
+        }
+        # The best moment to photograph; ignored unless it lies inside the moment.
+        frame = _ts_to_seconds(str(row.get("frame", "")))
+        if frame is not None and start <= frame <= end:
+            seg["frame"] = frame
+        segments.append(seg)
     segments.sort(key=lambda s: s["start"])
     return segments
 
