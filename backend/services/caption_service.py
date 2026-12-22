@@ -65,6 +65,54 @@ def _script_matches(text: str, lang_code: str) -> bool:
     return native / len(letters) >= 0.3
 
 
+# Scripts used by ONE language, so the text alone says which language it is.
+# (Latin, Cyrillic, Arabic, Devanagari and Chinese characters are shared by several
+# languages — Hindi/Marathi/Nepali, Arabic/Urdu/Persian… — so those are never relabelled.)
+_SCRIPT_LANG: list[tuple[int, int, str]] = [
+    (0x0980, 0x09FF, "bn"), (0x0A00, 0x0A7F, "pa"), (0x0A80, 0x0AFF, "gu"),
+    (0x0B00, 0x0B7F, "or"), (0x0B80, 0x0BFF, "ta"), (0x0C00, 0x0C7F, "te"),
+    (0x0C80, 0x0CFF, "kn"), (0x0D00, 0x0D7F, "ml"), (0x0D80, 0x0DFF, "si"),
+    (0x0E00, 0x0E7F, "th"), (0x0E80, 0x0EFF, "lo"), (0x1000, 0x109F, "my"),
+    (0x10A0, 0x10FF, "ka"), (0x0530, 0x058F, "hy"), (0x0590, 0x05FF, "he"),
+    (0x0370, 0x03FF, "el"), (0x1780, 0x17FF, "km"), (0x1200, 0x139F, "am"),
+    (0x1100, 0x11FF, "ko"), (0x3130, 0x318F, "ko"), (0xAC00, 0xD7AF, "ko"),
+    (0x3040, 0x30FF, "ja"),
+]
+
+
+def _script_language(text: str) -> str | None:
+    """The language a text's own alphabet points to, if most letters use a one-language script."""
+    letters = [c for c in (text or "")[:2000] if c.isalpha()]
+    if not letters:
+        return None
+    counts: dict[str, int] = {}
+    for c in letters:
+        o = ord(c)
+        for lo, hi, lang in _SCRIPT_LANG:
+            if lo <= o <= hi:
+                counts[lang] = counts.get(lang, 0) + 1
+                break
+    if not counts:
+        return None
+    lang = max(counts, key=counts.get)
+    return lang if counts[lang] >= 0.5 * len(letters) else None
+
+
+def correct_language(code: str, text: str) -> str:
+    """
+    Fix a language label that the text clearly contradicts — e.g. YouTube labelled the
+    automatic captions of a Tamil Short as Korean ("ko"). Only relabels when most letters
+    are in a script used by one language and the label is a different language; anything
+    uncertain keeps the original label.
+    """
+    by_script = _script_language(text)
+    base = (code or "").split("-")[0].lower()
+    if by_script and by_script != base:
+        print(f"[Captions] Language label '{code}' doesn't match the text's script — using '{by_script}'")
+        return by_script
+    return code
+
+
 class CaptionsBlocked(Exception):
     """YouTube refused the caption request (too many requests from this computer's IP)."""
 

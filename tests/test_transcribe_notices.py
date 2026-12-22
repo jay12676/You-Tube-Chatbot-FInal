@@ -113,3 +113,19 @@ def test_gemini_daily_limit_without_saved_copy(monkeypatch):
 def test_all_good_has_no_notices(monkeypatch):
     _setup(monkeypatch, captions=dict(GOOD))
     assert _load()["notices"] == []
+
+
+def test_mislabelled_captions_get_the_language_of_their_text(monkeypatch):
+    tamil = "சாமி ஒரு கேள்வி எல்லா பொருளோட விலையும்"
+    _setup(monkeypatch, captions={"segments": [{"text": tamil, "start": 0.0, "end": 2.0}],
+                                  "words": [], "full_text": tamil, "detected_language": "ko"})
+    assert _load()["detected_language"] == "ta"
+
+
+def test_old_saved_copy_with_a_wrong_label_is_shown_corrected(monkeypatch):
+    tamil = "சாமி ஒரு கேள்வி எல்லா பொருளோட விலையும்"
+    storage.save_video("vidTamil001", title="Short", duration=10, thumbnail="x", language="ko",
+                       full_text=tamil, segments=[{"text": tamil, "start": 0.0, "end": 2.0}],
+                       words=[], visuals=[])
+    _setup(monkeypatch, captions=None)
+    assert _load(refresh=False)["detected_language"] == "ta"

@@ -31,7 +31,7 @@ from backend.services.youtube_service import (
     get_frame_stream_url,
 )
 from backend.services.deepgram_service import transcribe_audio, DEEPGRAM_MODEL
-from backend.services.caption_service import get_youtube_captions, CaptionsBlocked
+from backend.services.caption_service import get_youtube_captions, CaptionsBlocked, correct_language
 from backend.services.friendly_errors import friendly_error, is_limit
 from backend.services.groq_service import (
     summarize_with_check, fact_check_for, chat_with_sources, generate_study_notes,
@@ -264,7 +264,9 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
 
     if transcript_result:
         print(f"[API] YouTube captions found: {len(transcript_result['segments'])} segments")
-        return {**transcript_result, "source": "captions", "captions_blocked": False}
+        lang = correct_language(transcript_result["detected_language"], transcript_result["full_text"])
+        return {**transcript_result, "detected_language": lang, "source": "captions",
+                "captions_blocked": False}
 
     if blocked:
         print("[API] YouTube is limiting caption requests — falling back to Deepgram...")
@@ -287,8 +289,10 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
     n_words = len(transcript_result.get("words", []))
     print(f"[API] Deepgram transcription: {len(transcript_result['segments'])} segments, {n_words} words")
     seconds = float(transcript_result.get("audio_seconds") or video_info.get("duration") or 0)
-    return {**transcript_result, "source": "deepgram", "captions_blocked": blocked,
-            "n_words": n_words, "few_words": _too_few_words(n_words, seconds)}
+    lang = correct_language(transcript_result["detected_language"], transcript_result["full_text"])
+    return {**transcript_result, "detected_language": lang, "source": "deepgram",
+            "captions_blocked": blocked, "n_words": n_words,
+            "few_words": _too_few_words(n_words, seconds)}
 
 
 # Normal speech is 100-150 words a minute. Under this many over a video of at least two
@@ -405,7 +409,8 @@ async def _serve_cached(request: TranscribeRequest, cached: dict) -> TranscriptR
         words=[WordTimestamp(**w) for w in cached["words"]],
         visual_segments=[VisualSegment(**v) for v in visuals],
         full_text=cached["full_text"],
-        detected_language=cached["language"],
+        # copies saved before the script check get their label corrected on the way out
+        detected_language=correct_language(cached["language"], cached["full_text"]),
         from_cache=True,
         cached_at=cached["updated_at"],
     )

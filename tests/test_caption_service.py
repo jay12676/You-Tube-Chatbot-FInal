@@ -167,3 +167,25 @@ def test_other_listing_errors_still_mean_no_captions(monkeypatch):
 
     monkeypatch.setattr(cs, "YouTubeTranscriptApi", Api)
     assert cs.get_youtube_captions("abcdefghijk") is None
+
+
+def test_language_label_is_corrected_when_the_text_clearly_disagrees():
+    from backend.services.caption_service import correct_language
+    tamil = "சாமி ஒரு கேள்வி எல்லா பொருளோட விலையும் ஏறிக்கிட்டே போகுதே"
+    assert correct_language("ko", tamil) == "ta"          # YouTube's real mistake on a Short
+    assert correct_language("en", tamil) == "ta"
+    assert correct_language("ta", tamil) == "ta"          # right label kept
+    assert correct_language("ta-IN", tamil) == "ta-IN"
+    assert correct_language("ja", "こんにちは、カタカナ") == "ja"
+    assert correct_language("en", "안녕하세요 세계") == "ko"
+
+
+def test_shared_scripts_are_never_relabelled():
+    from backend.services.caption_service import correct_language
+    assert correct_language("mr", "नमस्ते दुनिया आज") == "mr"   # Devanagari: Hindi or Marathi
+    assert correct_language("ur", "خوش آمدید دوستو") == "ur"   # Arabic script: Urdu or Arabic
+    assert correct_language("de", "Guten Tag zusammen") == "de"
+    assert correct_language("ja", "你好世界") == "ja"           # Chinese characters are shared
+    assert correct_language("en", "") == "en"
+    # mostly English with a little Tamil: not enough to relabel
+    assert correct_language("en", "This is a long English sentence with one word வணக்கம்") == "en"
