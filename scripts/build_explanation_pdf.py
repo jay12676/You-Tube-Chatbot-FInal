@@ -283,7 +283,7 @@ def build():
         ("FastAPI + Uvicorn", "The backend web framework + the server that runs it. Async, fast, auto-docs at /docs."),
         ("yt-dlp (+ a JS runtime)", "Downloads audio/video and reads video metadata from YouTube. Needs yt-dlp[default] (its challenge solver) plus node or deno installed, or YouTube answers HTTP 403."),
         ("youtube-transcript-api", "Fetches YouTube's own captions (fast, free, accurate)."),
-        ("Deepgram (Nova-2)", "Speech-to-text FALLBACK when a video has no captions."),
+        ("Deepgram (Nova-3, multi-language)", "Speech-to-text FALLBACK when a video has no captions."),
         ("Groq (gpt-oss-120b)", "The LLM: writes summaries, answers chat, generates study notes. Very fast. The model is configurable (GROQ_MODEL) because Groq retires models over time."),
         ("Google Gemini (flash)", "The VISION model: 'watches' the video and describes what's on screen."),
         ("fpdf2", "Builds the PDF study pack in pure Python."),
@@ -336,7 +336,8 @@ def build():
         "DEEPGRAM_API_KEY, GROQ_API_KEY — required.",
         "GEMINI_API_KEY — optional; without it the app runs audio-only (no visuals).",
         "GROQ_MODEL, GEMINI_VISION_MODEL, DEEPGRAM_MODEL — optional model overrides "
-        "(default Groq model: openai/gpt-oss-120b).",
+        "(default Groq model: openai/gpt-oss-120b; default Deepgram model: nova-3).",
+        "DEEPGRAM_LANGUAGE — optional, nova-3 only: 'multi' (default) or a fixed code like ta/hi/en.",
         "YTDLP_COOKIES_B64, YTDLP_PROXY — optional; help yt-dlp on servers YouTube treats as bots.",
         "APP_DB_PATH, CACHE_TTL_DAYS (30), AUDIT_RETENTION_DAYS (90) — optional; where the "
         "database lives, how long saved copies are reused, how long history is kept.",
@@ -417,6 +418,14 @@ def build():
               "chunks; all chunks go to Deepgram at once (asyncio.gather); results merge with each "
               "chunk's timestamps shifted by its offset. Same dict shape as captions — and, unlike "
               "captions, it includes real per-WORD timestamps.")
+    body(pdf, "Model: nova-3 with language=multi, which labels every word with its language; the "
+              "video's language is the one most words are in (Hinglish → hi). The older nova-2 "
+              "guessed the language for the whole file and got it badly wrong: on 2-minute clips a "
+              "Tamil film came back as 13 'Indonesian' junk words (nova-3: 149 Tamil words) and a "
+              "Hindi show came back in English (nova-3: 378 Hindi/Hinglish words); English was the "
+              "same. A temporary Deepgram error on one chunk (a real run got 408 on 1 of 4) used "
+              "to fail the whole video, so each chunk retries 408/429/5xx twice (2 s, 5 s). "
+              "Cost estimate: about $0.0052 per audio minute for nova-3 multi, $0.0043 for nova-2.")
     h2(pdf, "6.3  youtube_service.py")
     body(pdf, "Metadata + audio download + low-res video download + playlist expansion via yt-dlp. "
               "Always uses a CLEAN url + noplaylist so a radio-mix URL can't pull a different video.")
@@ -454,7 +463,11 @@ def build():
               "spoken lines and [VISUAL ...] lines chronologically up to the pause. "
               "generate_study_notes builds 'units' (one per visual moment, or transcript chunks if "
               "none), attaches the narration spoken during each, and asks Groq (JSON mode) to enrich "
-              "each unit BY INDEX with a teaching note.")
+              "each unit BY INDEX with a teaching note. The model first decides the video's KIND (it also "
+              "gets the title): a 'lesson' gets study notes; a 'story' (film, drama, comedy, vlog, "
+              "music) gets plain scene notes — what happens and who says what, never invented "
+              "lessons — and the PDF says 'Scene notes' and lists 'Main Events' instead of 'Key "
+              "Takeaways'.")
     body(pdf, "CHAT SOURCES: for chat, every context line is numbered, e.g. '[L12 03:27] ...'. The model "
               "must end its answer with 'SOURCES: 12, 15'. Code then splits that marker off, looks the "
               "numbers up, and returns each source's real time and text (max 5). The parser is "
@@ -771,7 +784,9 @@ def build():
         "as output), Deepgram's reported audio length, and the window list in the prompt "
         "(30-60 s by video length, HH:MM:SS over an hour).",
         "test_groq_notes.py — also the 'too large' retry with shorter narration, no retry on other "
-        "errors, and 'Scene N -' prefixes removed from headings.",
+        "errors, 'Scene N -' prefixes removed from headings, and story vs lesson notes.",
+        "test_deepgram_languages.py — nova-3 multi settings, the language most words are in, and "
+        "retrying a temporary Deepgram error but not 'out of credit'.",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
@@ -849,7 +864,7 @@ def build():
     qa(pdf, "How do you turn the video's audio into text?",
        "Two-tier. First I try YouTube's own captions via youtube-transcript-api — free, instant, "
        "accurate. Only if a video has no captions do I download the audio with yt-dlp and send it to "
-       "Deepgram (Nova-2) for speech-to-text. Captions-first keeps it fast and cheap.")
+       "Deepgram (Nova-3, multi-language mode) for speech-to-text. Captions-first keeps it fast and cheap.")
     qa(pdf, "Deepgram is slow on long audio. How did you speed it up?",
        "I split the audio into 5-minute chunks with ffmpeg and send ALL chunks to Deepgram "
        "concurrently with asyncio.gather. A 30-minute video becomes ~6 parallel requests, so "
@@ -1199,6 +1214,22 @@ def build():
        "after the metadata (about 5 s later), and a real reload returned all 40 windows. Then "
        "the same idea went app-wide: every rate limit (Groq, Gemini, Deepgram, YouTube) is now "
        "one plain sentence with when it will work again, instead of a raw error.")
+    qa(pdf, "Why did speech-to-text fail on Tamil, and why not just use Gemini?",
+       "Deepgram's nova-2 GUESSED one language for the whole file and guessed wrong (Indonesian "
+       "for Tamil, English for a Hindi show). I tested the same 2-minute clips four ways: nova-2 "
+       "auto-detect, nova-3 auto-detect (still Indonesian), nova-3 language=multi and nova-3 "
+       "language=ta. multi gave proper Tamil (149 words), real Hindi/Hinglish (378 words, vs 61 "
+       "English words before) and unchanged English, and on the whole 20-minute film 1,770 Tamil "
+       "words in 12 s. Gemini was not needed: Deepgram also returns per-word timings, which the "
+       "live word-by-word transcript depends on. The first full run also hit a one-off 408 on "
+       "one chunk, which is why chunks now retry temporary errors.")
+    qa(pdf, "Study notes for a film invented lessons. How did you fix that?",
+       "The notes prompt assumed every video is a lesson, so a Tamil film became 'Long-Term "
+       "Family Planning'. Now the model first labels the video lesson or story (with the title "
+       "as a hint) and, for a story, writes what happens and who says what, with headings like "
+       "'Woman eats chips on the train' and a 'Main Events' list; the PDF says 'Scene notes'. "
+       "Checked on both kinds: the film came out as scene notes, an English neural-network "
+       "lecture stayed study notes.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",

@@ -8,7 +8,7 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 
 - Live transcript that reveals each word exactly when it is spoken
 - **Visual understanding** — a Gemini vision model analyzes the video and produces a timestamped, **searchable Visual Timeline** of what appears on screen (diagrams, slides, code, scenes)
-- **📄 Study-notes PDF export** — turn any video into a downloadable study pack: screenshots of the on-screen slides/diagrams paired with notes that *teach the concept* and *explain what each image shows*. Choose **whole video** or **up to the pause point**
+- **📄 Study-notes PDF export** — turn any video into a downloadable study pack: screenshots of the on-screen slides/diagrams paired with notes that *teach the concept* and *explain what each image shows*. Choose **whole video** or **up to the pause point**. Films and other entertainment videos get plain **scene notes** (what happens, who says what, a *Main Events* list) instead of invented lessons
 - **Multimodal summary & chat** — the AI summary and chatbot answers blend what was *said* with what was *shown*
 - Works on **visuals-only videos** (no speech) — notes come from the visual content alone
 - Supports any language — fetches YouTube captions in the **video's original spoken language**, falls back to Deepgram
@@ -32,7 +32,7 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 | Frontend | Streamlit |
 | Backend | FastAPI + Uvicorn |
 | Audio / Video Download | yt-dlp |
-| Speech-to-Text | Deepgram Nova-2 |
+| Speech-to-Text | Deepgram Nova-3 (multi-language) |
 | Captions | youtube-transcript-api |
 | LLM / Chat / Notes | Groq (gpt-oss-120b) |
 | Visual understanding | Google Gemini (gemini-flash) |
@@ -169,7 +169,7 @@ project/
 
 **Single video:**
 1. Paste a YouTube URL and click **Transcribe**
-2. The backend runs two things **in parallel**: (a) the transcript — YouTube captions in the video's original language, or Deepgram on downloaded audio if there are none; (b) **Gemini visual analysis** of the video → timestamped on-screen moments. The video is cut into fixed windows — 30 s for videos up to 20 minutes, growing to at most 60 s for longer ones — and Gemini describes each window, so the Visual Timeline has steady detail on every run (a 20-minute video gives 40 rows)
+2. The backend runs two things **in parallel**: (a) the transcript — YouTube captions in the video's original language, or Deepgram nova-3 (multi-language, so Tamil, Hindi and mixed Hinglish work) on downloaded audio if there are none; (b) **Gemini visual analysis** of the video → timestamped on-screen moments. The video is cut into fixed windows — 30 s for videos up to 20 minutes, growing to at most 60 s for longer ones — and Gemini describes each window, so the Visual Timeline has steady detail on every run (a 20-minute video gives 40 rows)
 3. The video player and live transcript appear, plus a **📺 Visual Timeline** of what's shown on screen (searchable, auto-expanded for visuals-only videos)
 4. Words appear one by one as the video plays
 5. Pause the video → click **Get AI Summary** → a summary that blends what was *said* and *shown* up to that point. If fact-check is on, statements the video does not support are removed and listed under the summary
@@ -222,7 +222,8 @@ project/
 | `GEMINI_API_KEY` | optional | Google Gemini key for visual understanding; if missing, the app runs audio-only |
 | `GROQ_MODEL` | optional | Groq chat model (default `openai/gpt-oss-120b`) |
 | `GEMINI_VISION_MODEL` | optional | Gemini vision model (default `gemini-flash-latest`) |
-| `DEEPGRAM_MODEL` | optional | Deepgram model (default `nova-2`) |
+| `DEEPGRAM_MODEL` | optional | Deepgram model (default `nova-3`; `nova-2` guessed the wrong language for Tamil and Hindi) |
+| `DEEPGRAM_LANGUAGE` | optional | nova-3 only: `multi` (default — each word in its own language, so Hinglish works) or a fixed code such as `ta`, `hi`, `en` |
 | `DEEPGRAM_CHUNK_DURATION_SEC` | optional | Audio chunk size for parallel STT (default `300`) |
 | `APP_DB_PATH` | optional | Where the SQLite database lives (default `data/app.db`) |
 | `CACHE_TTL_DAYS` | optional | How long a saved transcript is reused (default `30`) |
@@ -232,7 +233,7 @@ project/
 | `GROQ_PRICE_IN_PER_M` / `GROQ_PRICE_OUT_PER_M` | optional | USD per million input/output tokens, used only for the cost estimate (defaults `0.15` / `0.75`) |
 | `GEMINI_PRICE_IN_PER_M` / `GEMINI_PRICE_OUT_PER_M` | optional | Gemini Flash prices for the cost estimate (defaults `0.30` / `2.50`) |
 | `GEMINI_LITE_PRICE_IN_PER_M` / `GEMINI_LITE_PRICE_OUT_PER_M` | optional | Used instead when the vision model name contains `lite` (defaults `0.10` / `0.40`) |
-| `DEEPGRAM_PRICE_PER_MIN` | optional | Deepgram price per audio minute for the cost estimate (default `0.0043`) — Deepgram bills by audio time, not tokens |
+| `DEEPGRAM_PRICE_PER_MIN` | optional | Deepgram price per audio minute for the cost estimate (default `0.0052` for nova-3 multi-language; `0.0043` when the model is nova-2) — Deepgram bills by audio time, not tokens |
 
 > **Free-tier note:** Gemini's free tier allows ~20 vision requests/day **per model**. If you hit the limit, switch `GEMINI_VISION_MODEL` (e.g. `gemini-flash-lite-latest`) for a fresh quota, or the app falls back to audio-only. Groq's free tier caps tokens/minute; study-notes requests are sized to stay within it.
 
