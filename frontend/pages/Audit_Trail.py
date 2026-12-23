@@ -38,6 +38,9 @@ CHECK_LABELS = {"supported": "✅ backed", "partly": "🟡 partly", "unsupported
                 "clean": "✅ all backed", "revised": "✂️ fixed", "flagged": "⚠️ flagged"}
 
 
+FEEDBACK_LABELS = {"up": "👍", "down": "👎"}
+
+
 def check_label(e: dict) -> str:
     extra = e.get("extra") or {}
     result = extra.get("support") if e["kind"] == "chat" else extra.get("fact_check")
@@ -199,6 +202,7 @@ with tab_audit:
             # Only chat answers have sources; other rows show a dash, not 0.
             "Sources": cell(len(e.get("sources") or []) if e["kind"] == "chat" else None, "{}"),
             "Check": check_label(e),
+            "Feedback": FEEDBACK_LABELS.get((e.get("extra") or {}).get("feedback"), DASH),
             "AI used": services_used(e) or DASH,
             "Time (s)": cell(e["latency_ms"] / 1000 if e.get("latency_ms") is not None else None, "{:.1f}"),
             "Tokens": cell((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) or None, "{:,}"),
@@ -219,6 +223,7 @@ with tab_audit:
             "prompt_tokens": e.get("prompt_tokens"), "completion_tokens": e.get("completion_tokens"),
             "check": (e.get("extra") or {}).get("support", {}).get("status")
                      or ((e.get("extra") or {}).get("fact_check") or {}).get("status"),
+            "feedback": (e.get("extra") or {}).get("feedback"),
             "langfuse_trace_id": (e.get("extra") or {}).get("trace_id"),
             "ai_used": services_used(e), "audio_minutes": audio_minutes(e),
             "usage_detail": "; ".join(usage_line(u) for u in e.get("usage") or []),
@@ -261,6 +266,10 @@ with tab_audit:
                         f"**est. cost:** ${pick.get('cost_usd') or 0:.5f}")
             for u in pick.get("usage") or []:
                 st.caption("• " + usage_line(u))
+            fb = (pick.get("extra") or {}).get("feedback")
+            if fb:
+                st.markdown(f"**Viewer feedback:** {FEEDBACK_LABELS[fb]} "
+                            + ("helpful" if fb == "up" else "not helpful"))
             tid = (pick.get("extra") or {}).get("trace_id")
             if tid:
                 st.caption(f"🔎 Langfuse trace id: `{tid}` (paste it into Langfuse's search to see every step)")

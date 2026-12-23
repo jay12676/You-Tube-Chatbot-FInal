@@ -1755,6 +1755,17 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             st.session_state.summary_loading = False
 
 
+    def _send_feedback(msg: dict) -> None:
+        """Send a 👍/👎 (or its removal) for one answer. Best-effort: a failed send is ignored."""
+        value = st.session_state.get(f"fb_{msg['mid']}")      # 1 = 👍, 0 = 👎, None = taken back
+        try:
+            requests.post(f"{BACKEND_URL}/api/chat/feedback",
+                          json={"value": value, "event_id": msg.get("event_id"),
+                                "trace_id": msg.get("trace_id")}, timeout=10)
+            msg["feedback"] = value
+        except Exception:  # noqa: BLE001
+            pass
+
     # --- Summary + Chat in a fragment so video player never rerenders ---
     @st.fragment
     def summary_and_chat():
@@ -1846,6 +1857,12 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                                         st.markdown(f"- {_q}")
                         if msg.get("sources"):
                             st.iframe(sources_html(msg["sources"]), height="content")
+                        # 👍/👎 on real answers (not on errors); saved in the audit trail
+                        # and, with Langfuse, as the 'user_feedback' score.
+                        if msg["role"] == "assistant" and msg.get("mid") and (
+                                msg.get("event_id") or msg.get("trace_id")):
+                            st.feedback("thumbs", key=f"fb_{msg['mid']}",
+                                        on_change=_send_feedback, args=(msg,))
 
             # Input — only this fragment reruns on submit, video is untouched
             user_question = st.chat_input("Type your question here...")
@@ -1903,6 +1920,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                      # the check runs as a second step (below), after the answer is on screen
                      "check_pending": _ok and bool(st.session_state.get("answer_check_opt", True)),
                      "question": user_question, "event_id": _data.get("event_id"),
+                     "mid": uuid.uuid4().hex,
                      "trace_id": _data.get("trace_id"), "trace_span_id": _data.get("trace_span_id")}
                 )
                 # Rerun only this fragment — video player is untouched.

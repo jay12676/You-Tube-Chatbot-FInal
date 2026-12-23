@@ -324,7 +324,12 @@ def build():
          "  app.py                  Streamlit UI (player, timeline, chat, export)\n"
          "  view_helpers.py         small pure helpers (HTML, text), unit-tested\n"
          "  pages/Audit_Trail.py    audit trail & saved-videos page\n"
-         "data/app.db               the database (created on first run, gitignored)\n"
+         "evals/\n"
+         "  chat_questions.json     the chatbot test set (15 questions + expected words)\n"
+         "  chat_eval.py            runs it, grades it, saves a Langfuse experiment\n"
+         "docs/DEMO.md              10-minute demo script: what to click, what to say\n"
+         "tests/                    pytest suite (AI services mocked, no network)\n"
+         "data/app.db             the database (created on first run, gitignored)\n"
          "assets/fonts/DejaVuSans.ttf   Unicode font bundled for PDFs (Latin etc.)\n"
          "assets/fonts/NotoSansDevanagari-*   Hindi fallback font + its OFL license\n"
          "assets/fonts/NotoSans<Script>-*     Tamil, Arabic, Thai... fallback fonts\n"
@@ -384,7 +389,9 @@ def build():
         "id and its Langfuse trace id",
         "/api/chat/check    — check an answer that is already on screen against the lines it "
         "cites; adds the result to the answer's audit row and Langfuse trace",
-        "/api/audit, /api/audit/stats — the logged events and their totals; DELETE /api/audit "
+        "/api/chat/feedback — a viewer's thumbs up (1) or down (0) on an answer, or null to "
+        "take it back; written on the audit row and as the Langfuse score user_feedback",
+        "/api/audit,/api/audit/stats — the logged events and their totals; DELETE /api/audit "
         "clears the history",
         "/api/cache, DELETE /api/cache/{video_id} — list or delete saved videos",
         "/api/export_notes  — build & return the PDF study pack",
@@ -608,6 +615,38 @@ def build():
         "to_thread copy the current trace context.",
         "Privacy: traces contain questions and transcripts, so they live on Langfuse's servers "
         "(or your own, if self-hosted). Tests switch tracing off, so test data is never sent.",
+        "Viewer feedback: the thumbs under an answer become the score user_feedback (1 or 0) on "
+        "that answer's trace. The score has a fixed id (trace id + '-user_feedback'), so changing "
+        "the vote REPLACES it instead of adding a second one, and taking the vote back deletes it.",
+    ])
+    h2(pdf, "6.9  evals/ (the chatbot test set)")
+    body(pdf, "The checks above say whether an answer matches the lines it cites. They can't say "
+              "whether the answer is RIGHT. For that you need questions whose answers you already "
+              "know: a test set (also called an eval). It turns 'the chatbot seems good' into a "
+              "number you can compare before and after a change.")
+    bullets(pdf, [
+        "chat_questions.json: 15 questions about three saved videos (two Shark Tank pitches and "
+        "a Tamil Short). Each lists the words a right answer must contain, as groups: the answer "
+        "needs one word from EVERY group (e.g. 'crore' or 'cr', AND '5%' or '5 per'). Three "
+        "questions are about things the videos never say; the right reply there is to say so "
+        "and cite no lines.",
+        "chat_eval.py asks the REAL chatbot each question (same code as the app), runs the answer "
+        "check, and grades it: answer_correct (1/0) and answer_supported (1/0.5/0). The whole run "
+        "gets accuracy and avg_support. It waits out Groq's per-minute limit, so a run takes "
+        "about 5 minutes and about 30 requests.",
+        "With Langfuse keys, the questions are uploaded once as the dataset "
+        "'youtube-chatbot-questions' (by id, so re-running never makes duplicates) and each run "
+        "is a Langfuse EXPERIMENT: every answer is a trace with its scores, and runs can be "
+        "compared side by side. --local runs without Langfuse; --limit N asks only N questions.",
+        "The first run scored 12 of 15. Reading the misses found two GRADER bugs and one real "
+        "app bug. The model writes '5 %' and '2 percent' with a narrow no-break space (U+202F), "
+        "so the grader now treats odd spaces as normal ones. The real bug: for an off-topic "
+        "question the model sometimes wrote ONLY 'SOURCES: none', and the app showed that "
+        "marker as the answer. Now an empty answer becomes 'The video doesn't mention this, so "
+        "I can't answer it from the video.'",
+        "The second run, after the fixes, scored 15 of 15, with average support 1.0 over the 12 "
+        "checked answers, in 277 seconds. Answers vary between runs, so one run is a sample, "
+        "not a guarantee; that is why each run is kept in Langfuse to compare.",
     ])
 
     # ---------------- Phase 7 ----------------
@@ -669,6 +708,9 @@ def build():
         "with care' (warning) or 'no lines cited' (info) — with an expander listing the parts that aren't backed. The check runs "
         "AFTER the input box is drawn, so you can type the next question while it runs. A "
         "checkbox (on by default) turns it off.",
+        "Thumbs up / thumbs down (st.feedback) under each answer. Each answer has its own random "
+        "id, so the buttons keep their state when the chat re-runs; a click posts to "
+        "/api/chat/feedback with the answer's audit id and trace id.",
         "Chat follows the LATEST pause: each question reads the live pause point from the "
         "backend (falling back to the summary's), so after watching on and pausing again you can "
         "ask about the new part without pressing 'Get AI Summary'. Each answer shows "
@@ -679,7 +721,7 @@ def build():
         "total (Questions + Summaries + Transcribed + Saved copy used), average answer time "
         "(chat and summaries only), estimated cost, a 'What each AI service used' row (Groq "
         "tokens, Gemini tokens, Deepgram minutes), charts per day, search/type/video filters, a "
-        "table with 'Check', 'AI used' and 'Audio (min)' columns and CSV download, one-event detail "
+        "table with 'Check', 'Feedback', 'AI used' and 'Audio (min)' columns and CSV download, one-event detail "
         "(sources, fact-check, answer check, per-service usage, Langfuse trace id), a 'delete history' button behind a confirm "
         "box, and a Saved videos tab with delete buttons. Empty cells show '—', not 'None'; with "
         "only one day of data the answer-time chart shows bars, since a line needs two points.",
@@ -868,10 +910,15 @@ def build():
         "errors, 'Scene N -' prefixes removed from headings, and story vs lesson notes.",
         "test_deepgram_languages.py — nova-3 multi settings, the language most words are in, and "
         "retrying a temporary Deepgram error but not 'out of credit'.",
+        "test_eval_and_feedback.py — the questions file is well formed, grading (word groups, "
+        "odd spaces, 'not in the video' questions), run totals, the Langfuse evaluators, a whole "
+        "run with Groq mocked, a missing transcript, rate-limit waits, the dataset created once, "
+        "an answer that is only 'SOURCES: none' turned into a sentence, and feedback: saved, "
+        "replaced, taken back, bad values refused, working without Langfuse.",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "185 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
+    body(pdf, "198 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome (22 of 22 checks passed, "
               "including: summary shown while its check is still running, the check result replacing "
@@ -929,6 +976,8 @@ def build():
         ("Answer check", "A second, small AI pass that says whether a chat answer is backed by the transcript lines it cites."),
         ("Tracing / trace", "A recorded timeline of one action and every step inside it (here: in Langfuse)."),
         ("Score / evaluator", "A number saved on a trace that says how good the result was (e.g. answer_supported = 1)."),
+        ("Test set / eval", "Fixed questions with known answers, asked again after every change so quality is measured, not guessed."),
+        ("Dataset / experiment", "In Langfuse: the stored test questions, and one recorded run over them with its scores."),
     ]
     for term, desc in gloss:
         pdf.set_font("Deja", "B", 10.3); pdf.set_text_color(*DARK)
@@ -1330,7 +1379,19 @@ def build():
        "test, an answer naming 'The House Party by Savar' was checked against its 5 cited lines "
        "and scored 1 in under a second; a browser run passed 27 of 27 checks. Limits: the check "
        "judges only the lines the answer cites (an answer drawing on other lines may be marked "
-       "'partly'), and it is a second opinion, not proof.")
+       "'partly'), and it is a second opinion, not proof. That check can't tell whether an "
+       "answer is RIGHT, so there is also a test set of 15 questions with known answers "
+       "(evals/), run as a Langfuse experiment, plus thumbs up/down from viewers.")
+    qa(pdf, "Tell me about your eval. What did it find?",
+       "15 questions about three videos, each with the words a right answer must contain, and "
+       "three questions the videos never answer, where the right reply is to say so. The script "
+       "asks the real chatbot, grades each answer (answer_correct) and its check "
+       "(answer_supported), and saves the run as a Langfuse experiment so runs can be compared. "
+       "The first run scored 12 of 15. Reading the three misses mattered more than the score: "
+       "two were the grader's fault (the model writes '5 %' with a narrow no-break space), and "
+       "one was a real bug users would have seen: for 'What is the capital of Australia?' the "
+       "model wrote only 'SOURCES: none', and the app showed that marker as the answer. Both "
+       "fixed, then re-run: 15 of 15. Lesson: always read the failures before trusting the number.")
     qa(pdf, "You already had an audit trail. Why add Langfuse?",
        "The audit trail says WHAT happened and what it cost. Langfuse shows HOW: the exact "
        "prompt sent to the AI, every step inside one action (captions, Deepgram chunks, Gemini, "

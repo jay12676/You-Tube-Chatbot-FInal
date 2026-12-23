@@ -201,6 +201,12 @@ class ChatCheckResponse(BaseModel):
     support: dict                        # {status, score, unsupported[], reason}
 
 
+class ChatFeedbackRequest(BaseModel):
+    value: int | None                    # 1 = 👍, 0 = 👎, None = vote taken back
+    event_id: int | None = None
+    trace_id: str | None = None
+
+
 class PlaylistVideoItem(BaseModel):
     id: str
     title: str
@@ -728,6 +734,30 @@ def chat_check(request: ChatCheckRequest):
                  if res.get("requests") else None)
         _safe(storage.add_to_event, request.event_id, usage=usage, extra={"support": support})
     return ChatCheckResponse(support=support)
+
+
+@app.post("/api/chat/feedback")
+def chat_feedback(request: ChatFeedbackRequest):
+    """
+    The viewer's 👍/👎 on an answer: saved on the answer's audit row and, with Langfuse,
+    as the 'user_feedback' score (1 or 0) next to the automatic 'answer_supported', so
+    people's opinion and the checker's can be compared. Changing the vote replaces it;
+    taking it back removes it.
+    """
+    if request.value not in (0, 1, None):
+        raise HTTPException(status_code=400, detail="value must be 1 (👍), 0 (👎) or null")
+    label = {1: "up", 0: "down"}.get(request.value)
+    if request.trace_id:
+        score_id = f"{request.trace_id}-user_feedback"
+        if label:
+            tracing.score(request.trace_id, "user_feedback", float(request.value), data_type="NUMERIC",
+                          comment="👍 helpful" if request.value else "👎 not helpful", score_id=score_id)
+        else:
+            tracing.delete_score(score_id)
+    if request.event_id:
+        _safe(storage.add_to_event, request.event_id, extra={"feedback": label})
+    print(f"[API] Answer feedback: {label or 'removed'}")
+    return {"ok": True, "feedback": label}
 
 
 @app.post("/api/playlist", response_model=PlaylistResponse)

@@ -160,16 +160,29 @@ def observe(name: str, *, as_type: str = "span", trace_id: str | None = None,
 
 
 def score(trace_id: str | None, name: str, value, *, comment: str | None = None,
-          data_type: str | None = None) -> None:
-    """Save a score (e.g. how well an answer is backed by the transcript) on a trace."""
+          data_type: str | None = None, score_id: str | None = None) -> None:
+    """Save a score (e.g. how well an answer is backed by the transcript) on a trace.
+    Saving again with the same score_id replaces the earlier value (a changed 👍/👎)."""
     lf = _get()
     if lf is None or not trace_id:
         return
     try:
+        kw = {"score_id": score_id} if score_id else {}
         lf.create_score(trace_id=trace_id, name=name, value=value,
-                        comment=comment or None, data_type=data_type)
+                        comment=comment or None, data_type=data_type, **kw)
     except Exception as e:  # noqa: BLE001
         _warn("score", e)
+
+
+def delete_score(score_id: str) -> None:
+    """Remove a score saved with score_id (a 👍/👎 that was taken back)."""
+    lf = _get()
+    if lf is None or not score_id:
+        return
+    try:
+        lf.api.scores.delete(score_id)
+    except Exception as e:  # noqa: BLE001
+        _warn("delete score", e)
 
 
 def flush() -> None:

@@ -1,0 +1,43 @@
+{
+  "about": "Test set for the chatbot. Each question has the answer the video gives (checked by hand against the transcript). 'must_mention' lists word groups: the answer must contain one word from EVERY group to count as correct. Questions marked expect=not_in_video are about something the video never says: the right answer is to say so and cite no lines.",
+  "videos": {
+    "LA8As1dKjTw": {"title": "Pizza Galleria — Shark Tank India", "url": "https://www.youtube.com/watch?v=LA8As1dKjTw", "pause_time": 480},
+    "ojMtCdTDeyo": {"title": "The House Party — Shark Tank India S4", "url": "https://www.youtube.com/watch?v=ojMtCdTDeyo", "pause_time": 480},
+    "nsvYkHDueA4": {"title": "Tamil AI Comedy #Shorts", "url": "https://www.youtube.com/shorts/nsvYkHDueA4", "pause_time": 11}
+  },
+  "questions": [
+    {"id": "pizza-launch", "video": "LA8As1dKjTw", "question": "When was Pizza Galleria launched?",
+     "expected": "December 2015", "must_mention": [["2015"]]},
+    {"id": "pizza-outlets", "video": "LA8As1dKjTw", "question": "How many outlets does Pizza Galleria have?",
+     "expected": "30 outlets across Haryana, Punjab, Delhi and NCR", "must_mention": [["30", "thirty"]]},
+    {"id": "pizza-town", "video": "LA8As1dKjTw", "question": "Which town are the founders from?",
+     "expected": "Gohana, a small town in Haryana", "must_mention": [["gohana"]]},
+    {"id": "pizza-ask", "video": "LA8As1dKjTw", "question": "How much money are the founders asking for, and for how much equity?",
+     "expected": "1 crore for 2% equity", "must_mention": [["crore", " cr", "10 million"], ["2%", "2 %", "2 per", "two per"]]},
+    {"id": "pizza-monthly", "video": "LA8As1dKjTw", "question": "How many pizzas does Pizza Galleria sell in a month?",
+     "expected": "4 to 5 lakh pizzas a month", "must_mention": [["lakh", "lac", "400,000", "500,000", "400000", "500000"]]},
+    {"id": "pizza-veg", "video": "LA8As1dKjTw", "question": "Why does Pizza Galleria sell only vegetarian food?",
+     "expected": "The founder's religious father followed a Jain guru, who told him never to earn a living by killing a living being",
+     "must_mention": [["jain", "guru", "religious", "spiritual", "kill", "harm", "hurt", "living being", "life"]]},
+    {"id": "pizza-not-in-video", "video": "LA8As1dKjTw", "question": "Who won the 2011 Cricket World Cup?",
+     "expected": "The video does not say", "expect": "not_in_video"},
+
+    {"id": "party-name", "video": "ojMtCdTDeyo", "question": "What is the name of the company?",
+     "expected": "The House Party by Savar", "must_mention": [["house party"]]},
+    {"id": "party-founders", "video": "ojMtCdTDeyo", "question": "Who are the founders?",
+     "expected": "Savar Malhotra and Tanisha Malhotra", "must_mention": [["savar", "sawar", "sabar", "sovar"], ["tanisha", "tanasha", "tanysha"]]},
+    {"id": "party-city", "video": "ojMtCdTDeyo", "question": "Which city are the founders from?",
+     "expected": "Gurgaon", "must_mention": [["gurgaon", "gurugram"]]},
+    {"id": "party-ask", "video": "ojMtCdTDeyo", "question": "What is their ask from the sharks?",
+     "expected": "1 crore for 5% equity", "must_mention": [["crore", " cr", "10 million"], ["5%", "5 %", "5 per", "five per"]]},
+    {"id": "party-instagram", "video": "ojMtCdTDeyo", "question": "How much of their business comes from Instagram?",
+     "expected": "90%", "must_mention": [["90"]]},
+    {"id": "party-not-in-video", "video": "ojMtCdTDeyo", "question": "What is the capital of Australia?",
+     "expected": "The video does not say", "expect": "not_in_video"},
+
+    {"id": "short-topic", "video": "nsvYkHDueA4", "question": "What is the man complaining about?",
+     "expected": "That the prices of everything keep going up", "must_mention": [["price", "cost", "inflation", "expensive", "rising"]]},
+    {"id": "short-not-in-video", "video": "nsvYkHDueA4", "question": "Which team won the 2022 FIFA World Cup?",
+     "expected": "The video does not say", "expect": "not_in_video"}
+  ]
+}

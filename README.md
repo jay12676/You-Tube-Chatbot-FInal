@@ -21,10 +21,16 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 - **✅ Fact-checked summaries** — a second AI pass looks for statements the video does not support and removes them, and shows you what was removed (can be switched off)
 - **🔍 Checked chat answers** — after each answer appears, a second small AI request checks it against the transcript lines it cites and says under the answer: ✅ backed, 🟡 partly backed, ⚠️ not backed, or ℹ️ no lines cited (can be switched off; one extra Groq request per question)
 - **📈 Langfuse tracing (optional)** — with Langfuse keys set, every AI request shows up in [Langfuse](https://langfuse.com) as a timeline with its prompt, answer, tokens, cost and time, and the answer checks are saved there as quality scores (`answer_supported`, `summary_supported`)
+- **👍 / 👎 under every answer** — viewers rate answers; the vote is saved on the audit row and, with Langfuse on, as a `user_feedback` score on the answer's trace (clicking again takes the vote back)
+- **🧪 Chatbot test set with a score** — 15 fixed questions about 3 saved videos, each with a known answer (including questions the video does *not* answer, where the right reply is "the video doesn't say"). `python -m evals.chat_eval` asks them all, grades every answer and prints the score; with Langfuse on, each run is saved as a Langfuse **experiment** so runs can be compared side by side
 - **⚡ Saved transcripts** — a video is saved the first time it is transcribed; pasting the same link again loads it instantly and uses no AI quota (🔄 Re-transcribe forces a fresh copy)
 - **📜 Audit trail page** — every question, summary and video load is logged: totals, answer speed, estimated AI cost, charts per day, search, filters, CSV download, and a list of saved videos you can delete
 - Resume video without losing chat history
 - Parallel processing — transcript ∥ visual analysis, and notes ∥ frame extraction — for fast turnaround
+
+---
+
+**Showing the project to someone?** [docs/DEMO.md](docs/DEMO.md) is a 10-minute demo script: what to click and what to say.
 
 ---
 
@@ -158,6 +164,11 @@ project/
 │   ├── app.py                   # Streamlit UI (player, visual timeline, export, chat)
 │   ├── view_helpers.py          # small HTML/text helpers used by the UI
 │   └── pages/Audit_Trail.py     # audit trail & saved-videos page
+├── evals/
+│   ├── chat_questions.json      # the chatbot test set: questions + words a right answer must contain
+│   └── chat_eval.py             # runs the test set, grades it, saves a Langfuse experiment
+├── docs/DEMO.md                 # step-by-step demo script (what to click, what to say)
+├── tests/                       # pytest suite (no network: AI services are mocked)
 ├── assets/
 │   └── fonts/                   # Unicode fonts bundled for multi-language PDFs
 ├── data/app.db                  # created on first run (gitignored — holds users' questions)
@@ -188,6 +199,18 @@ project/
 
 **Langfuse (optional):** add `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` to `backend/.env` (free Hobby plan at [cloud.langfuse.com](https://cloud.langfuse.com): create a project and copy its keys) and restart the backend. Each user action becomes one trace — `load-video`, `summary`, `chat`, `export-notes` — grouped by browser session and tagged with the video. Inside it are the steps: `video-info`, `youtube-captions`, `download-audio`, `deepgram` (one per chunk), `gemini-visuals`, and each Groq request (`summary`, `fact-check`, `chat-answer`, `support-check`, `study-notes`) with its prompt, answer, tokens and estimated cost. The answer check and the summary fact-check run in a second request after the answer or summary is on screen, but still appear **inside** their trace (`chat` → `chat-answer` + `support-check`, `summary` → `fact-check`), so each question or summary is one row in Langfuse; they are also saved as scores, so Langfuse can chart answer quality over time. The audit page shows each event's trace id. Without the keys the app works exactly the same; if Langfuse is unreachable, requests are not slowed or broken (data is sent in the background); tests never send to Langfuse. Note that traces contain the questions and transcripts.
 
+**Viewer feedback:** under each answer there is a 👍 / 👎. A click calls `/api/chat/feedback`, which writes `feedback: up/down` on the question's audit row (the audit page has a **Feedback** column and it is in the CSV) and, with Langfuse on, saves a `user_feedback` score (1 = 👍, 0 = 👎) on the answer's trace. Changing the vote replaces the score; clicking the same thumb again removes it.
+
+**Chatbot test set:** `evals/chat_questions.json` holds 15 questions about three videos (a Shark Tank pitch for Pizza Galleria, one for The House Party, and a Tamil Short), each with the words a right answer must contain — e.g. the launch year, the amount asked for and the stake — plus three questions the videos never answer (the right reply is to say so, citing no lines). The videos must be saved once (load each in the app); then run:
+
+```bash
+python -m evals.chat_eval                         # all 15 questions; Langfuse experiment if keys are set
+python -m evals.chat_eval --limit 3 --local       # quick try, nothing sent to Langfuse
+python -m evals.chat_eval --run-name "new prompt" # name the run to compare it later
+```
+
+Each question gets the real chatbot answer and the answer check, then two scores: `answer_correct` (1/0) and `answer_supported` (1 / 0.5 / 0). The run also gets `accuracy` and `avg_support`. The script prints a report, saves it to `data/evals/` (gitignored), and with Langfuse on creates the dataset `youtube-chatbot-questions` and adds the run to the experiment `chatbot-answers`, where runs sit side by side (open **Datasets → youtube-chatbot-questions → Runs**). A run is about 30 Groq requests and takes about 5 minutes, because it waits out Groq's per-minute limit. The first run scored 12 of 15; all three misses were fixed (two were the grader not matching the narrow space the model writes in "5 %", one was a real bug: for an off-topic question the model sometimes wrote only `SOURCES: none`, which the app now turns into "The video doesn't mention this…"). The second run, after the fixes, scored **15 of 15**, with every checked answer backed by its cited lines (average support 1.0). Answers can vary between runs, so treat one run as a sample, not a guarantee.
+
 > **Limits:** the fact-check and the answer check are second opinions, not guarantees — it catches some unsupported statements but not all, and results can vary between runs. The audit and cache `DELETE` endpoints have no authentication; that is fine while the backend runs only on your own computer, but add auth before exposing it.
 
 **Playlist:**
@@ -209,6 +232,7 @@ project/
 | POST | `/api/fact_check` | Fact-check a summary that is already shown (the app shows the summary first, then checks it here); waits out Groq's per-minute limit, and adds the result to the summary's audit row |
 | POST | `/api/chat` | Ask a question via RAG chatbot (spoken + visual context); returns the answer, its `sources`, its audit `event_id`, and its Langfuse `trace_id` and `trace_span_id` |
 | POST | `/api/chat/check` | Check an answer that is already shown against the lines it cites → `supported` / `partly` / `unsupported` / `no_sources` / `skipped`; adds the result to the answer's audit row and, given `trace_id` + `trace_span_id`, nests the check inside the answer's Langfuse trace |
+| POST | `/api/chat/feedback` | Save a viewer's 👍 (`value: 1`) or 👎 (`0`) on an answer, or take it back (`null`); given `event_id` and `trace_id`, writes it on the audit row and as the Langfuse score `user_feedback` |
 | GET | `/api/audit` | List logged events (`q`, `kind`, `video_id`, `limit`, `offset`) |
 | GET | `/api/audit/stats` | Totals, average answer time, tokens, estimated cost, events per day |
 | DELETE | `/api/audit` | Delete the whole audit history |

@@ -563,6 +563,9 @@ def _split_answer_and_sources(raw: str, index: dict[int, dict]) -> tuple[str, li
     return answer, sources
 
 
+NO_ANSWER_TEXT = "The video doesn't mention this, so I can't answer it from the video."
+
+
 def chat_with_sources(
     question: str,
     segments: list[dict],
@@ -633,8 +636,13 @@ Please answer questions based on this transcript content."""
 
     res = _complete(messages, step="chat-answer", temperature=0.4, max_tokens=1024)
     answer, sources = _split_answer_and_sources(res["text"], index)
+    if not answer.strip():
+        # The model sometimes writes only "SOURCES: none" for an off-topic question.
+        # Don't show that marker (or a blank bubble): say it in words.
+        answer = (NO_ANSWER_TEXT if not sources
+                  else "Here is the part of the video that covers this; see the sources below.")
     return {
-        "answer": answer or res["text"].strip(),
+        "answer": answer,
         "sources": sources,
         "prompt_tokens": res["prompt_tokens"],
         "completion_tokens": res["completion_tokens"],
