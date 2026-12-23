@@ -67,6 +67,11 @@ class Observation:
     def trace_id(self) -> str | None:
         return getattr(self._span, "trace_id", None) if self._span is not None else None
 
+    @property
+    def id(self) -> str | None:
+        """This step's own id, so a later step can be nested under it."""
+        return getattr(self._span, "id", None) if self._span is not None else None
+
     def update(self, **fields) -> None:
         """Add output, usage, cost, metadata… to the span. None values are left out."""
         if self._span is None:
@@ -77,6 +82,24 @@ class Observation:
             _warn("update", e)
 
 
+# A step joined to an earlier trace (the answer check runs in a second request, after the
+# 'chat' step has finished) is flagged by the Langfuse library as a new top-level step,
+# because it can't see the parent in this request. We know the parent, so clear the flags
+# and Langfuse shows the check INSIDE its question instead of as a separate row.
+_ROOT_FLAGS = ("langfuse.internal.as_root", "langfuse.internal.is_app_root")
+
+
+def _not_a_root(handle: "Observation") -> None:
+    otel_span = getattr(handle._span, "_otel_span", None)
+    if otel_span is None:
+        return
+    try:
+        for flag in _ROOT_FLAGS:
+            otel_span.set_attribute(flag, False)
+    except Exception as e:  # noqa: BLE001
+        _warn("nesting", e)
+
+
 def _short(value, limit: int = 200) -> str:
     # Trace-wide attributes must be short strings.
     return str(value)[:limit]
@@ -84,6 +107,7 @@ def _short(value, limit: int = 200) -> str:
 
 @contextmanager
 def observe(name: str, *, as_type: str = "span", trace_id: str | None = None,
+            parent_id: str | None = None, trace_name: str | None = None,
             session_id: str | None = None, video_id: str | None = None,
             tags: list[str] | None = None, new_trace: bool = False, **fields):
     """
@@ -91,9 +115,10 @@ def observe(name: str, *, as_type: str = "span", trace_id: str | None = None,
 
     new_trace=True starts a trace named `name` (one per user action: a question, a
     summary, a video load) and tags it with the browser session and video, so Langfuse
-    can group a person's questions. trace_id adds the step to an earlier trace instead
-    (the answer check joins the answer's trace). Otherwise the step nests inside
-    whatever step is running. `fields` go to Langfuse as they are (input, model, …).
+    can group a person's questions. trace_id adds the step to an earlier trace instead,
+    nested under the step parent_id (the answer check goes under its 'chat' step), and
+    trace_name keeps that trace's name. Otherwise the step nests inside whatever step is
+    running. `fields` go to Langfuse as they are (input, model, …).
     """
     lf = _get()
     opened = []                    # context managers to close, innermost last
@@ -102,17 +127,20 @@ def observe(name: str, *, as_type: str = "span", trace_id: str | None = None,
         try:
             kw = {k: v for k, v in fields.items() if v is not None}
             if trace_id:
-                kw["trace_context"] = {"trace_id": trace_id}
+                kw["trace_context"] = ({"trace_id": trace_id, "parent_span_id": parent_id}
+                                       if parent_id else {"trace_id": trace_id})
             cm = lf.start_as_current_observation(name=name, as_type=as_type, **kw)
             handle = Observation(cm.__enter__())
             opened.append(cm)
+            if trace_id and parent_id:
+                _not_a_root(handle)
             if new_trace or trace_id:
                 from langfuse import propagate_attributes
                 pa = propagate_attributes(
                     session_id=_short(session_id) if session_id else None,
                     metadata={"video_id": _short(video_id)} if video_id else None,
                     tags=tags or None,
-                    trace_name=name if new_trace else None,
+                    trace_name=name if new_trace else trace_name,
                 )
                 pa.__enter__()
                 opened.append(pa)

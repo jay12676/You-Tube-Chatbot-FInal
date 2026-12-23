@@ -123,7 +123,8 @@ def test_a_question_and_its_check_form_one_trace_with_a_score(monkeypatch, recor
 
     check = api.post("/api/chat/check", json={
         "question": "How many outlets?", "answer": chat["answer"], "sources": chat["sources"],
-        "segments": SEGS, "pause_time": 60, "event_id": chat["event_id"], "trace_id": trace_id}).json()
+        "segments": SEGS, "pause_time": 60, "event_id": chat["event_id"], "trace_id": trace_id,
+        "trace_span_id": chat["trace_span_id"]}).json()
     assert check["support"]["status"] == "supported"
 
     spans = recorded.spans()
@@ -132,6 +133,14 @@ def test_a_question_and_its_check_form_one_trace_with_a_score(monkeypatch, recor
     # all three steps belong to the same trace
     assert {format(s.context.trace_id, "032x") for s in (root, answer, checker)} == {trace_id}
     assert answer.parent.span_id == root.context.span_id
+    # the check is nested INSIDE the 'chat' step (not a second top-level step), and keeps
+    # the trace's name, so Langfuse shows one row per question
+    assert chat["trace_span_id"] == format(root.context.span_id, "016x")
+    assert checker.parent.span_id == root.context.span_id
+    assert _attr(checker, "langfuse.trace.name") == "chat"
+    assert not _attr(checker, "langfuse.internal.as_root")         # not flagged as a new top-level step
+    assert not _attr(checker, "langfuse.internal.is_app_root")
+    assert _attr(root, "langfuse.internal.is_app_root")            # …while 'chat' still is the root
     # the trace is grouped by browser session and tagged with the video
     assert _attr(root, "session.id") == "browser-1"
     assert _attr(root, "langfuse.trace.name") == "chat"
@@ -162,3 +171,19 @@ def test_summary_fact_check_score_is_the_share_of_backed_claims(recorded):
     main._score_fact_check("t3", {"status": "skipped", "reason": "limit"})      # no score
     assert [(s["trace_id"], s["name"], s["value"]) for s in recorded.scores] == [
         ("t1", "summary_supported", 0.75), ("t2", "summary_supported", 1.0)]
+
+
+def test_the_summary_fact_check_is_nested_inside_the_summary(monkeypatch, recorded):
+    client, _ = _groq("- They have 30 outlets.", json.dumps({"claims_checked": 1, "unsupported": []}))
+    monkeypatch.setattr(gs, "_get_client", lambda: client)
+    summ = api.post("/api/summarize", json={"segments": SEGS, "pause_time": 60, "fact_check": False,
+                                            "video_id": "vid1", "sid": "browser-1"}).json()
+    api.post("/api/fact_check", json={"summary": summ["summary"], "segments": SEGS, "pause_time": 60,
+                                      "event_id": summ["event_id"], "trace_id": summ["trace_id"],
+                                      "trace_span_id": summ["trace_span_id"]})
+    spans = recorded.spans()
+    root, check = spans["summary"], spans["fact-check"]
+    assert check.parent.span_id == root.context.span_id
+    assert format(check.context.trace_id, "032x") == summ["trace_id"]
+    assert _attr(check, "langfuse.trace.name") == "summary"
+    assert [(s["name"], s["value"]) for s in recorded.scores] == [("summary_supported", 1.0)]

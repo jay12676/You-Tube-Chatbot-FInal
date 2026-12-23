@@ -1735,6 +1735,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 st.session_state.summary_check = None
                 st.session_state.summary_event_id = data.get("event_id")
                 st.session_state.summary_trace_id = data.get("trace_id")
+                st.session_state.summary_trace_span_id = data.get("trace_span_id")
                 st.session_state.check_pending = bool(fact_check_on)
                 st.session_state.summary_loading = False
                 st.rerun()
@@ -1803,6 +1804,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                             "visual_segments": st.session_state.get("visual_segments", []),
                             "event_id": st.session_state.summary_event_id,
                             "trace_id": st.session_state.get("summary_trace_id"),
+                            "trace_span_id": st.session_state.get("summary_trace_span_id"),
                         },
                         timeout=300,
                     )
@@ -1901,7 +1903,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                      # the check runs as a second step (below), after the answer is on screen
                      "check_pending": _ok and bool(st.session_state.get("answer_check_opt", True)),
                      "question": user_question, "event_id": _data.get("event_id"),
-                     "trace_id": _data.get("trace_id")}
+                     "trace_id": _data.get("trace_id"), "trace_span_id": _data.get("trace_span_id")}
                 )
                 # Rerun only this fragment — video player is untouched.
                 # (A bare st.rerun() defaults to scope="app" and would re-run the
@@ -1937,6 +1939,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                             "visual_segments": st.session_state.get("visual_segments", []),
                             "event_id": _pending.get("event_id"),
                             "trace_id": _pending.get("trace_id"),
+                            "trace_span_id": _pending.get("trace_span_id"),
                         },
                         timeout=120,
                     )

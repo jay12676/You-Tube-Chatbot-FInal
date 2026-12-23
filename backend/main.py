@@ -143,6 +143,7 @@ class SummarizeResponse(BaseModel):
     fact_check: dict | None = None       # {status, checked, removed[], reason}
     event_id: int | None = None          # audit row; pass it to /api/fact_check
     trace_id: str | None = None          # Langfuse trace; pass it to /api/fact_check
+    trace_span_id: str | None = None     # its 'summary' step, so the check nests under it
 
 
 class FactCheckRequest(BaseModel):
@@ -152,6 +153,7 @@ class FactCheckRequest(BaseModel):
     visual_segments: list[dict] = []
     event_id: int | None = None          # the summary's audit row, to add the check to
     trace_id: str | None = None          # the summary's Langfuse trace, to add the check to
+    trace_span_id: str | None = None     # …and the step to nest it under
 
 
 class FactCheckResponse(BaseModel):
@@ -180,6 +182,7 @@ class ChatResponse(BaseModel):
     sources: list[dict] = []             # transcript lines the answer was based on
     event_id: int | None = None          # audit row; pass it to /api/chat/check
     trace_id: str | None = None          # Langfuse trace; pass it to /api/chat/check
+    trace_span_id: str | None = None     # its 'chat' step, so the check nests under it
 
 
 class ChatCheckRequest(BaseModel):
@@ -191,6 +194,7 @@ class ChatCheckRequest(BaseModel):
     visual_segments: list[dict] = []
     event_id: int | None = None
     trace_id: str | None = None
+    trace_span_id: str | None = None
 
 
 class ChatCheckResponse(BaseModel):
@@ -617,6 +621,7 @@ def summarize_video(request: SummarizeRequest):
             fact_check=res.get("fact_check"),
             event_id=event_id,
             trace_id=trace.trace_id,
+            trace_span_id=trace.id,
         )
 
     except ValueError as e:
@@ -634,6 +639,7 @@ def fact_check_endpoint(request: FactCheckRequest):
     per-minute limit). Never fails: a check that can't run comes back as "skipped".
     """
     with tracing.observe("fact-check", as_type="evaluator", trace_id=request.trace_id,
+                         parent_id=request.trace_span_id, trace_name="summary",
                          input={"summary": request.summary}) as step:
         fc = fact_check_for(request.summary, request.segments, request.pause_time, request.visual_segments)
         step.update(output={k: fc.get(k) for k in ("status", "checked", "removed", "kept", "reason")})
@@ -684,7 +690,7 @@ def chat_about_video(request: ChatRequest):
                extra={"pause_time": request.pause_time, "trace_id": trace.trace_id})
 
         return ChatResponse(answer=res["answer"], sources=res["sources"],
-                            event_id=event_id, trace_id=trace.trace_id)
+                            event_id=event_id, trace_id=trace.trace_id, trace_span_id=trace.id)
 
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -702,6 +708,7 @@ def chat_check(request: ChatCheckRequest):
     Never fails: a check that can't run comes back as "skipped".
     """
     with tracing.observe("support-check", as_type="evaluator", trace_id=request.trace_id,
+                         parent_id=request.trace_span_id, trace_name="chat",
                          input={"question": request.question, "answer": request.answer,
                                 "sources": request.sources}) as step:
         res = check_answer_support(request.question, request.answer, request.sources,
