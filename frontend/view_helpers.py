@@ -120,11 +120,24 @@ def sources_html(sources: list[dict]) -> str:
         ".t:hover{background:#4c1d95;color:#fff}"
         ".x{font-size:13px;line-height:1.45;color:#cbd5e1}.v{color:#7dd3fc}"
         "</style>"
+        "<div id='w' style='padding:1px 0'>"
         "<div class='h'>📎 Sources — click a time to jump the video there</div>"
         f"{rows}"
+        "</div>"
         "<script>document.querySelectorAll('.t').forEach(function(b){b.onclick=function(){"
         "var m={type:'yt_seek',time:parseFloat(b.dataset.t)};var f=window.parent.frames;"
-        "for(var i=0;i<f.length;i++){try{f[i].postMessage(m,'*')}catch(e){}}}});</script>"
+        "for(var i=0;i<f.length;i++){try{f[i].postMessage(m,'*')}catch(e){}}}});"
+        # Streamlit sizes this frame from max(content, the frame's own starting height), so a
+        # short list kept an empty gap under it. Report the list's real height instead, using
+        # the message Streamlit's own size script sends (if that ever changes, the gap returns,
+        # nothing breaks).
+        "(function(){var w=document.getElementById('w');function fit(){"
+        "window.parent.postMessage({type:'streamlit:iframe:setSize',"
+        "width:Math.ceil(document.body.getBoundingClientRect().width),"
+        "height:Math.ceil(w.getBoundingClientRect().height)+4},'*')}"
+        "window.addEventListener('load',function(){setTimeout(fit,0)});"
+        "if(window.ResizeObserver){new ResizeObserver(fit).observe(w)}})();"
+        "</script>"
     )
 
 
