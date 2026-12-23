@@ -17,7 +17,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # find view_helpers however it's launched
 from view_helpers import (
     clock, moments_up_to, transcript_blocks, transcript_html, transcript_text,
-    saved_ago, sources_html, fact_check_note, prefer_ipv4,
+    saved_ago, sources_html, fact_check_note, support_note, prefer_ipv4,
 )
 
 # Load .env from the frontend/ directory (same folder as this file)
@@ -1734,6 +1734,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 st.session_state.summary = data["summary"]
                 st.session_state.summary_check = None
                 st.session_state.summary_event_id = data.get("event_id")
+                st.session_state.summary_trace_id = data.get("trace_id")
                 st.session_state.check_pending = bool(fact_check_on)
                 st.session_state.summary_loading = False
                 st.rerun()
@@ -1801,6 +1802,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                             "pause_time": float(pt),
                             "visual_segments": st.session_state.get("visual_segments", []),
                             "event_id": st.session_state.summary_event_id,
+                            "trace_id": st.session_state.get("summary_trace_id"),
                         },
                         timeout=300,
                     )
@@ -1830,6 +1832,16 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                         st.write(msg["content"])
                         if msg.get("pause"):
                             st.caption(f"⏸️ Based on the video up to {format_duration(int(msg['pause']))}")
+                        if msg.get("check_pending"):
+                            st.caption("🔍 Checking this answer against the transcript lines it used…")
+                        _sn = support_note(msg.get("support"))
+                        if _sn:
+                            st.caption(_sn)
+                            _bad = (msg.get("support") or {}).get("unsupported") or []
+                            if _bad:
+                                with st.expander(f"🔍 {len(_bad)} part(s) the cited lines don't back"):
+                                    for _q in _bad:
+                                        st.markdown(f"- {_q}")
                         if msg.get("sources"):
                             st.iframe(sources_html(msg["sources"]), height="content")
 
@@ -1872,27 +1884,68 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                         },
                         timeout=60,
                     )
-                    if resp.status_code == 200:
-                        answer, sources = resp.json()["answer"], resp.json().get("sources", [])
+                    _ok, _data = resp.status_code == 200, {}
+                    if _ok:
+                        _data = resp.json()
+                        answer, sources = _data["answer"], _data.get("sources", [])
                     else:
                         _detail = resp.json().get('detail', '')
                         answer = f"⏳ {_detail}" if resp.status_code == 429 else f"Error: {_detail}"
                         sources = []
                 except Exception as e:
+                    _ok, _data = False, {}
                     answer, sources = f"Could not connect to backend: {str(e)}", []
 
                 st.session_state.chat_history.append(
-                    {"role": "assistant", "content": answer, "sources": sources, "pause": ask_pause}
+                    {"role": "assistant", "content": answer, "sources": sources, "pause": ask_pause,
+                     # the check runs as a second step (below), after the answer is on screen
+                     "check_pending": _ok and bool(st.session_state.get("answer_check_opt", True)),
+                     "question": user_question, "event_id": _data.get("event_id"),
+                     "trace_id": _data.get("trace_id")}
                 )
                 # Rerun only this fragment — video player is untouched.
                 # (A bare st.rerun() defaults to scope="app" and would re-run the
                 # whole page on every chat message.)
                 rerun_fragment()
 
+            st.checkbox(
+                "Check each answer against the transcript lines it used (one extra AI request per question)",
+                value=True,
+                key="answer_check_opt",
+            )
+
             if st.session_state.chat_history:
                 if st.button("🗑️ Clear Chat", key="clear_chat_btn"):
                     st.session_state.chat_history = []
                     rerun_fragment()
+
+            # Second step: check the newest answer that is already on screen. Its flag is
+            # cleared before the request, so an interrupted check is never sent twice.
+            _pending = next((m for m in reversed(st.session_state.chat_history)
+                             if m.get("check_pending")), None)
+            if _pending is not None:
+                _pending["check_pending"] = False
+                try:
+                    _r = requests.post(
+                        f"{BACKEND_URL}/api/chat/check",
+                        json={
+                            "question": _pending.get("question", ""),
+                            "answer": _pending["content"],
+                            "sources": _pending.get("sources", []),
+                            "segments": st.session_state.transcript_data,
+                            "pause_time": float(_pending.get("pause") or 0),
+                            "visual_segments": st.session_state.get("visual_segments", []),
+                            "event_id": _pending.get("event_id"),
+                            "trace_id": _pending.get("trace_id"),
+                        },
+                        timeout=120,
+                    )
+                    _pending["support"] = (_r.json()["support"] if _r.status_code == 200
+                                           else {"status": "skipped", "reason": f"error {_r.status_code}"})
+                except Exception as _e:
+                    _pending["support"] = {"status": "skipped",
+                                           "reason": f"could not reach the backend ({type(_e).__name__})"}
+                rerun_fragment()
 
     summary_and_chat()
 

@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 _FRONTEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _FRONTEND)
 load_dotenv(os.path.join(_FRONTEND, ".env"))
-from view_helpers import clock, prefer_ipv4, saved_ago  # noqa: E402
+from view_helpers import clock, prefer_ipv4, saved_ago, support_note  # noqa: E402
 
 BACKEND_URL = prefer_ipv4(os.getenv("BACKEND_URL", "http://localhost:8011"))
 
@@ -31,6 +31,17 @@ KIND_LABELS = {
 
 SERVICE_NAMES = {"groq": "Groq", "gemini": "Gemini", "deepgram": "Deepgram"}
 DASH = "—"
+
+# Short labels for the answer check (chat) and the fact-check (summary) in the table.
+CHECK_LABELS = {"supported": "✅ backed", "partly": "🟡 partly", "unsupported": "⚠️ not backed",
+                "no_sources": "ℹ️ no lines cited", "skipped": "skipped",
+                "clean": "✅ all backed", "revised": "✂️ fixed", "flagged": "⚠️ flagged"}
+
+
+def check_label(e: dict) -> str:
+    extra = e.get("extra") or {}
+    result = extra.get("support") if e["kind"] == "chat" else extra.get("fact_check")
+    return CHECK_LABELS.get((result or {}).get("status"), DASH)
 
 
 def services_used(e: dict) -> str | None:
@@ -187,6 +198,7 @@ with tab_audit:
             "Answer": (e.get("answer") or "")[:140],
             # Only chat answers have sources; other rows show a dash, not 0.
             "Sources": cell(len(e.get("sources") or []) if e["kind"] == "chat" else None, "{}"),
+            "Check": check_label(e),
             "AI used": services_used(e) or DASH,
             "Time (s)": cell(e["latency_ms"] / 1000 if e.get("latency_ms") is not None else None, "{:.1f}"),
             "Tokens": cell((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) or None, "{:,}"),
@@ -205,6 +217,9 @@ with tab_audit:
             "sources": "; ".join(f"{s.get('time')} {s.get('text')}" for s in (e.get("sources") or [])),
             "model": e.get("model"), "latency_ms": e.get("latency_ms"),
             "prompt_tokens": e.get("prompt_tokens"), "completion_tokens": e.get("completion_tokens"),
+            "check": (e.get("extra") or {}).get("support", {}).get("status")
+                     or ((e.get("extra") or {}).get("fact_check") or {}).get("status"),
+            "langfuse_trace_id": (e.get("extra") or {}).get("trace_id"),
             "ai_used": services_used(e), "audio_minutes": audio_minutes(e),
             "usage_detail": "; ".join(usage_line(u) for u in e.get("usage") or []),
             "est_cost_usd": e.get("cost_usd"),
@@ -235,11 +250,20 @@ with tab_audit:
                             f"{len(fc.get('removed') or [])} unsupported")
                 for r in fc.get("removed") or []:
                     st.markdown(f"- ~~{r.get('claim', '')}~~ — {r.get('reason', '')}")
+            sup = (pick.get("extra") or {}).get("support")
+            if sup:
+                st.markdown(f"**Answer check:** {support_note(sup)}"
+                            + (f" _({sup['reason']})_" if sup.get("reason") and sup.get("status") != "skipped" else ""))
+                for q in sup.get("unsupported") or []:
+                    st.markdown(f"- {q}")
             took = f"{pick['latency_ms'] / 1000:.1f}s" if pick.get("latency_ms") is not None else DASH
             st.markdown(f"**AI used:** {services_used(pick) or DASH} · **time:** {took} · "
                         f"**est. cost:** ${pick.get('cost_usd') or 0:.5f}")
             for u in pick.get("usage") or []:
                 st.caption("• " + usage_line(u))
+            tid = (pick.get("extra") or {}).get("trace_id")
+            if tid:
+                st.caption(f"🔎 Langfuse trace id: `{tid}` (paste it into Langfuse's search to see every step)")
 
     with st.expander("🗑️ Delete the whole history"):
         st.caption("This removes the audit trail only. Saved videos are kept.")

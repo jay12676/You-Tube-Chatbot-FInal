@@ -10,6 +10,8 @@ import time
 from groq import Groq
 from dotenv import load_dotenv
 
+from backend.services import tracing
+
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
 # Model — override via GROQ_MODEL env var
@@ -82,26 +84,49 @@ def _usage(response) -> tuple[int, int]:
     return int(getattr(u, "prompt_tokens", 0) or 0), int(getattr(u, "completion_tokens", 0) or 0)
 
 
-def _complete(messages: list[dict], *, max_retries: int | None = None, **kwargs) -> dict:
+def _groq_cost(prompt_tokens: int, completion_tokens: int) -> float:
+    from backend.services.storage import usage_cost
+    return usage_cost("groq", prompt_tokens, completion_tokens, model=MODEL)
+
+
+def _model_params(kwargs: dict) -> dict:
+    """The request settings worth showing in Langfuse (temperature, max_tokens, …)."""
+    out = {k: kwargs[k] for k in ("temperature", "max_tokens") if k in kwargs}
+    if "response_format" in kwargs:
+        out["response_format"] = str(kwargs["response_format"].get("type"))
+    effort = (kwargs.get("extra_body") or {}).get("reasoning_effort")
+    if effort:
+        out["reasoning_effort"] = effort
+    return out
+
+
+def _complete(messages: list[dict], *, step: str = "groq", max_retries: int | None = None,
+              **kwargs) -> dict:
     """One Groq call, returning the text plus what the audit trail needs.
 
+    step names the call in Langfuse (chat-answer, summary, fact-check, …).
     max_retries=0 turns off the Groq library's own quiet retries, for callers that
     handle rate limits themselves (the fact-check).
     """
-    client = _get_client()
-    if max_retries is not None and hasattr(client, "with_options"):
-        client = client.with_options(max_retries=max_retries)
-    t0 = time.perf_counter()
-    response = client.chat.completions.create(model=MODEL, messages=messages, **kwargs)
-    pt, ct = _usage(response)
-    return {
-        "text": response.choices[0].message.content or "",
-        "prompt_tokens": pt,
-        "completion_tokens": ct,
-        "latency_ms": int((time.perf_counter() - t0) * 1000),
-        "model": MODEL,
-        "requests": 1,
-    }
+    with tracing.observe(step, as_type="generation", model=MODEL, input=messages,
+                         model_parameters=_model_params(kwargs)) as gen:
+        client = _get_client()
+        if max_retries is not None and hasattr(client, "with_options"):
+            client = client.with_options(max_retries=max_retries)
+        t0 = time.perf_counter()
+        response = client.chat.completions.create(model=MODEL, messages=messages, **kwargs)
+        pt, ct = _usage(response)
+        text = response.choices[0].message.content or ""
+        gen.update(output=text, usage_details={"input": pt, "output": ct},
+                   cost_details={"total": _groq_cost(pt, ct)})
+        return {
+            "text": text,
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "model": MODEL,
+            "requests": 1,
+        }
 
 
 # What every Groq-calling function reports for the audit trail. "requests" counts the
@@ -165,6 +190,7 @@ Please provide a clear, concise summary of the key points covered so far:
 
     res = _complete(
         [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+        step="summary",
         temperature=0.3,
         max_tokens=SUMMARY_MAX_TOKENS,
     )
@@ -372,6 +398,7 @@ Output JSON only — no prose, no markdown fences."""
             try:
                 return _complete(
                     [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                    step="fact-check",
                     max_retries=0,
                     temperature=0.0,
                     max_tokens=4000,
@@ -604,7 +631,7 @@ Please answer questions based on this transcript content."""
     # Add the current question
     messages.append({"role": "user", "content": question})
 
-    res = _complete(messages, temperature=0.4, max_tokens=1024)
+    res = _complete(messages, step="chat-answer", temperature=0.4, max_tokens=1024)
     answer, sources = _split_answer_and_sources(res["text"], index)
     return {
         "answer": answer or res["text"].strip(),
@@ -626,6 +653,124 @@ def chat_with_context(
 ) -> str:
     """Answer text only (see chat_with_sources for the version that also returns sources)."""
     return chat_with_sources(question, segments, pause_time, chat_history, visual_segments)["answer"]
+
+
+# ── checking a chat answer against the lines it cites ────────────────────────
+# A second, small AI request after the answer is on screen. The checker sees only the
+# cited lines (plus the line before and after each, for context), not the whole
+# transcript, so it stays cheap and inside Groq's per-minute token limit.
+
+SUPPORT_SCORES = {"supported": 1.0, "partly": 0.5, "unsupported": 0.0}
+SUPPORT_MAX_WAITS = 1          # wait out at most one per-minute rate limit (≤ 65 s)
+
+
+def _cited_lines(sources: list[dict], segments: list[dict], pause_time: float,
+                 visual_segments: list[dict] | None) -> str:
+    """The cited transcript lines, each with its neighbours; cited ones are marked '*'."""
+    _text, index = _build_indexed_context(segments, visual_segments, pause_time)
+    wanted = {(round(float(s.get("start", -1)), 3), s.get("kind")) for s in sources or []}
+    cited = [n for n, line in index.items() if (round(line["start"], 3), line["kind"]) in wanted]
+    show = sorted({m for n in cited for m in (n - 1, n, n + 1) if m in index})
+    out, prev = [], None
+    for n in show:
+        if prev is not None and n != prev + 1:
+            out.append("…")
+        line = index[n]
+        tag = f"VISUAL {line['time']}" if line["kind"] == "visual" else line["time"]
+        out.append(f"{'*' if n in cited else ' '} [{tag}] {line['text']}")
+        prev = n
+    return "\n".join(out)
+
+
+def check_answer_support(question: str, answer: str, sources: list[dict], segments: list[dict],
+                         pause_time: float, visual_segments: list[dict] | None = None) -> dict:
+    """
+    Is a chat answer backed by the transcript lines it cites?
+
+    Returns {"status": "supported"|"partly"|"unsupported"|"no_sources"|"skipped",
+             "score": 1.0|0.5|0.0|None, "unsupported": [str], "reason": str, **usage}.
+    "no_sources" = the answer cites no lines (usually "the video doesn't say"), so there
+    is nothing to check and no request is made. Never raises.
+    """
+    usage = _no_usage()
+
+    def result(status: str, **kw) -> dict:
+        return {"status": status, "score": SUPPORT_SCORES.get(status),
+                "unsupported": kw.get("unsupported", []), "reason": kw.get("reason", ""), **usage}
+
+    lines = _cited_lines(sources, segments, pause_time, visual_segments) if sources else ""
+    if not lines:
+        return result("no_sources", reason="the answer cites no transcript lines")
+
+    system_prompt = (
+        "You check whether an answer about a video is backed by the transcript lines it cites. "
+        "Judge only against the lines given, never outside knowledge. Respond with JSON only."
+    )
+    user_prompt = f"""QUESTION:
+{question}
+
+ANSWER:
+{answer}
+
+TRANSCRIPT LINES THE ANSWER CITES (lines marked * are cited; the others are the lines just
+before and after, for context; VISUAL lines describe what is on screen):
+{lines}
+
+Decide:
+- "supported": every factual statement in the answer is said in these lines, or is a plain restatement of them.
+- "partly": the main point is backed by these lines, but some statements are not.
+- "unsupported": the main point is not in these lines.
+
+Return STRICT JSON with exactly this shape:
+{{"verdict": "supported" or "partly" or "unsupported",
+  "unsupported": ["short quote from the answer that the lines do not back", ...],
+  "reason": "one short sentence"}}
+"unsupported" is an empty list when the verdict is "supported". Output JSON only."""
+
+    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+    try:
+        data = None
+        for attempt in (1, 2):
+            waits = 0
+            while True:
+                try:
+                    res = _complete(messages, step="support-check", max_retries=0, temperature=0.0,
+                                    max_tokens=1500, response_format={"type": "json_object"},
+                                    extra_body={"reasoning_effort": FACT_CHECK_EFFORT})
+                    break
+                except Exception as e:  # noqa: BLE001
+                    wait = _rate_limit_wait(e)
+                    if wait is not None and waits < SUPPORT_MAX_WAITS:
+                        waits += 1
+                        print(f"[SupportCheck] Groq rate limit — waiting {wait:.0f}s, then trying again")
+                        _sleep(wait)
+                        usage = _add_usage(usage, {**_no_usage(), "latency_ms": int(wait * 1000)})
+                        continue
+                    if not _is_rate_limit(e):
+                        usage = _add_usage(usage, {**_no_usage(), "requests": 1})
+                    if attempt == 1 and "json_validate_failed" in str(e):
+                        res = None
+                        break
+                    raise
+            if res is None:
+                continue
+            usage = _add_usage(usage, {k: res[k] for k in USAGE_KEYS})
+            data = _parse_json_object(res["text"])
+            if data is not None:
+                break
+        if data is None:
+            return result("skipped", reason="the checker's answer could not be read")
+
+        verdict = str(data.get("verdict") or "").strip().lower()
+        if verdict not in SUPPORT_SCORES:
+            return result("skipped", reason="the checker gave no clear verdict")
+        quotes = [str(q).strip() for q in (data.get("unsupported") or []) if str(q).strip()]
+        return result(verdict, unsupported=quotes[:5] if verdict != "supported" else [],
+                      reason=str(data.get("reason") or "").strip())
+
+    except Exception as e:  # noqa: BLE001 - the check must never break the chat
+        print(f"[SupportCheck] skipped ({type(e).__name__}: {e})")
+        return result("skipped", reason=_skip_reason(e))
 
 
 def generate_study_notes(
@@ -773,16 +918,20 @@ Rules:
 - Output JSON only — no prose, no markdown fences."""
 
     def _ask(narration_cap: int):
-        return _get_client().chat.completions.create(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": _user_prompt(_moments(narration_cap))},
-            ],
-            temperature=0.3,
-            max_tokens=3500,
-            response_format={"type": "json_object"},
-        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": _user_prompt(_moments(narration_cap))},
+        ]
+        settings = {"temperature": 0.3, "max_tokens": 3500, "response_format": {"type": "json_object"}}
+        with tracing.observe("study-notes", as_type="generation", model=MODEL, input=messages,
+                             model_parameters=_model_params(settings),
+                             metadata={"narration_cap": narration_cap}) as gen:
+            response = _get_client().chat.completions.create(model=MODEL, messages=messages, **settings)
+            pt, ct = _usage(response)
+            gen.update(output=response.choices[0].message.content,
+                       usage_details={"input": pt, "output": ct},
+                       cost_details={"total": _groq_cost(pt, ct)})
+            return response
 
     try:
         try:

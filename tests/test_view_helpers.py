@@ -5,7 +5,17 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "frontend"))
 
 from view_helpers import (clock, moments_up_to, transcript_blocks, transcript_html, transcript_text,
-                          saved_ago, sources_html, fact_check_note, prefer_ipv4)
+                          saved_ago, sources_html, fact_check_note, support_note, prefer_ipv4)
+
+
+def test_support_note_says_how_well_an_answer_is_backed():
+    assert support_note(None) is None
+    assert support_note({"status": "supported"}).startswith("✅")
+    assert support_note({"status": "partly"}).startswith("🟡")
+    assert support_note({"status": "unsupported"}).startswith("⚠️")
+    assert "nothing to check" in support_note({"status": "no_sources"})
+    assert support_note({"status": "skipped", "reason": "Groq's free daily limit is used up"}) == (
+        "ℹ️ Answer check skipped (Groq's free daily limit is used up).")
 
 VIS = [{"start": 10, "label": "a", "description": "x"},
        {"start": 100, "label": "b", "description": "y"},

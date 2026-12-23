@@ -12,6 +12,8 @@ import tempfile
 import httpx
 from dotenv import load_dotenv
 
+from backend.services import tracing
+
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
 DEEPGRAM_API_URL = "https://api.deepgram.com/v1/listen"
@@ -276,25 +278,36 @@ async def _transcribe_single_file(audio_path: str, api_key: str, label: str = ""
     # One failed chunk fails the whole video, and Deepgram now and then answers a chunk
     # with a temporary error (a real run got "408 Request Timeout" on 1 of 4 chunks; the
     # same file worked on the next try). Retry those; anything else fails at once.
-    for attempt in range(len(_RETRY_DELAYS_S) + 1):
-        try:
-            async with httpx.AsyncClient(timeout=600.0) as client:
-                response = await client.post(
-                    DEEPGRAM_API_URL,
-                    headers=headers,
-                    params=_DEEPGRAM_PARAMS,
-                    content=audio_data,
-                )
-                response.raise_for_status()
-                return _parse_deepgram_result(response.json())
-        except (httpx.HTTPStatusError, httpx.TransportError) as e:
-            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
-            temporary = status is None or status in _RETRY_STATUSES
-            if not temporary or attempt == len(_RETRY_DELAYS_S):
-                raise
-            wait = _RETRY_DELAYS_S[attempt]
-            print(f"[Deepgram]{tag} temporary error ({status or type(e).__name__}); retrying in {wait}s")
-            await asyncio.sleep(wait)
+    with tracing.observe("deepgram" + (f" {label}" if label else ""), as_type="generation",
+                         model=DEEPGRAM_MODEL, input={"audio_mb": round(size_mb, 2)},
+                         model_parameters={k: str(v) for k, v in _DEEPGRAM_PARAMS.items()}) as step:
+        for attempt in range(len(_RETRY_DELAYS_S) + 1):
+            try:
+                async with httpx.AsyncClient(timeout=600.0) as client:
+                    response = await client.post(
+                        DEEPGRAM_API_URL,
+                        headers=headers,
+                        params=_DEEPGRAM_PARAMS,
+                        content=audio_data,
+                    )
+                    response.raise_for_status()
+                    result = _parse_deepgram_result(response.json())
+                secs = float(result.get("audio_seconds") or 0)
+                from backend.services.storage import usage_cost
+                step.update(output={"words": len(result.get("words", [])), "language": result.get("detected_language"),
+                                    "text": (result.get("full_text") or "")[:2000]},
+                            usage_details={"audio_seconds": int(round(secs))},
+                            cost_details={"total": usage_cost("deepgram", audio_seconds=secs, model=DEEPGRAM_MODEL)},
+                            metadata={"attempts": attempt + 1})
+                return result
+            except (httpx.HTTPStatusError, httpx.TransportError) as e:
+                status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+                temporary = status is None or status in _RETRY_STATUSES
+                if not temporary or attempt == len(_RETRY_DELAYS_S):
+                    raise
+                wait = _RETRY_DELAYS_S[attempt]
+                print(f"[Deepgram]{tag} temporary error ({status or type(e).__name__}); retrying in {wait}s")
+                await asyncio.sleep(wait)
 
 
 async def transcribe_audio(audio_path: str) -> dict:

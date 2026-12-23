@@ -14,6 +14,8 @@ import time
 
 from dotenv import load_dotenv
 
+from backend.services import tracing
+
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
 VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-flash-latest")
@@ -257,11 +259,21 @@ async def analyze_video_visuals_detailed(youtube_url: str, duration: int) -> dic
     # Gemini regularly answers 503 "high demand" for a few seconds. Retry those
     # (only those — quota/429 and other errors fail fast) with a short backoff.
     delays = _RETRY_DELAYS
+    prompt = _prompt(duration)
     for attempt in range(len(delays) + 1):
         try:
-            res = await asyncio.to_thread(_call_gemini, clean_url, _prompt(duration))
-            raw, usage = res if isinstance(res, tuple) else (res, None)
-            segments = _parse_visual_response(raw)
+            with tracing.observe("gemini-visuals", as_type="generation", model=VISION_MODEL,
+                                 input={"video": clean_url, "prompt": prompt},
+                                 metadata={"attempt": attempt + 1, "duration_s": duration}) as gen:
+                res = await asyncio.to_thread(_call_gemini, clean_url, prompt)
+                raw, usage = res if isinstance(res, tuple) else (res, None)
+                segments = _parse_visual_response(raw)
+                if usage:
+                    from backend.services.storage import usage_cost
+                    gen.update(usage_details={"input": usage["input_tokens"], "output": usage["output_tokens"]},
+                               cost_details={"total": usage_cost("gemini", usage["input_tokens"],
+                                                                 usage["output_tokens"], model=VISION_MODEL)})
+                gen.update(output={"moments": len(segments), "segments": segments})
             used = f" ({usage['input_tokens']:,} tokens in / {usage['output_tokens']:,} out)" if usage else ""
             print(f"[Vision] Got {len(segments)} visual segments{used}")
             return done(segments, usage)

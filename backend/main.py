@@ -34,9 +34,9 @@ from backend.services.deepgram_service import transcribe_audio, DEEPGRAM_MODEL
 from backend.services.caption_service import get_youtube_captions, CaptionsBlocked, correct_language
 from backend.services.friendly_errors import friendly_error, is_limit
 from backend.services.groq_service import (
-    summarize_with_check, fact_check_for, chat_with_sources, generate_study_notes,
+    summarize_with_check, fact_check_for, chat_with_sources, generate_study_notes, check_answer_support,
 )
-from backend.services import storage
+from backend.services import storage, tracing
 from backend.services.vision_service import analyze_video_visuals_detailed
 from backend.services.notes_service import extract_frames, build_study_notes_pdf
 
@@ -61,6 +61,7 @@ def _audit(kind: str, **fields) -> int | None:
 async def _lifespan(_app):
     _safe(storage.purge_old_events)      # drop audit rows past the retention window
     yield
+    tracing.flush()                      # send any Langfuse traces still queued
 
 
 app = FastAPI(
@@ -141,6 +142,7 @@ class SummarizeResponse(BaseModel):
     segments_used: int
     fact_check: dict | None = None       # {status, checked, removed[], reason}
     event_id: int | None = None          # audit row; pass it to /api/fact_check
+    trace_id: str | None = None          # Langfuse trace; pass it to /api/fact_check
 
 
 class FactCheckRequest(BaseModel):
@@ -149,6 +151,7 @@ class FactCheckRequest(BaseModel):
     pause_time: float
     visual_segments: list[dict] = []
     event_id: int | None = None          # the summary's audit row, to add the check to
+    trace_id: str | None = None          # the summary's Langfuse trace, to add the check to
 
 
 class FactCheckResponse(BaseModel):
@@ -175,6 +178,23 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     sources: list[dict] = []             # transcript lines the answer was based on
+    event_id: int | None = None          # audit row; pass it to /api/chat/check
+    trace_id: str | None = None          # Langfuse trace; pass it to /api/chat/check
+
+
+class ChatCheckRequest(BaseModel):
+    question: str
+    answer: str
+    sources: list[dict] = []
+    segments: list[dict]
+    pause_time: float
+    visual_segments: list[dict] = []
+    event_id: int | None = None
+    trace_id: str | None = None
+
+
+class ChatCheckResponse(BaseModel):
+    support: dict                        # {status, score, unsupported[], reason}
 
 
 class PlaylistVideoItem(BaseModel):
@@ -256,11 +276,16 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
     """
     print("[API] Trying YouTube captions first...")
     blocked = False
-    try:
-        transcript_result = await asyncio.to_thread(get_youtube_captions, video_info["id"])
-    except CaptionsBlocked:
-        blocked = True
-        transcript_result = None
+    with tracing.observe("youtube-captions", input={"video_id": video_info["id"]}) as step:
+        try:
+            transcript_result = await asyncio.to_thread(get_youtube_captions, video_info["id"])
+        except CaptionsBlocked:
+            blocked = True
+            transcript_result = None
+        step.update(output={"found": bool(transcript_result), "blocked_by_youtube": blocked,
+                            "segments": len(transcript_result["segments"]) if transcript_result else 0,
+                            "language": (transcript_result or {}).get("detected_language")},
+                    level="WARNING" if blocked else None)
 
     if transcript_result:
         print(f"[API] YouTube captions found: {len(transcript_result['segments'])} segments")
@@ -272,7 +297,8 @@ async def _get_audio_transcript(url: str, video_info: dict) -> dict:
         print("[API] YouTube is limiting caption requests — falling back to Deepgram...")
     else:
         print("[API] No YouTube captions — falling back to Deepgram...")
-    audio_path = await asyncio.to_thread(download_audio, url, video_info["id"])
+    with tracing.observe("download-audio", input={"video_id": video_info["id"]}):
+        audio_path = await asyncio.to_thread(download_audio, url, video_info["id"])
     print(f"[API] Audio saved: {audio_path}")
 
     try:
@@ -380,7 +406,8 @@ def _transcribe_usage(transcript_result: dict, vision: dict | None) -> list[dict
     return usage
 
 
-async def _serve_cached(request: TranscribeRequest, cached: dict) -> TranscriptResponse:
+async def _serve_cached(request: TranscribeRequest, cached: dict,
+                        trace_id: str | None = None) -> TranscriptResponse:
     """Build the response from a saved copy, retrying Gemini only if it had found nothing."""
     started = time.perf_counter()
     visuals = cached["visuals"]
@@ -398,7 +425,7 @@ async def _serve_cached(request: TranscribeRequest, cached: dict) -> TranscriptR
            latency_ms=int((time.perf_counter() - started) * 1000),
            usage=[vision["usage"]] if vision and vision.get("usage") else None,
            extra={"segments": len(cached["segments"]), "visuals": len(visuals),
-                  "visual_retry": vision is not None})
+                  "visual_retry": vision is not None, "trace_id": trace_id})
     print(f"[API] Served '{cached['title']}' from the saved copy ({len(cached['segments'])} segments)")
     return TranscriptResponse(
         video_id=cached["video_id"],
@@ -425,18 +452,32 @@ async def transcribe_video(request: TranscribeRequest):
     A video that was transcribed before is served from the saved copy (instant, no AI
     quota used) unless `refresh` is set or the copy is older than CACHE_TTL_DAYS.
     """
+    with tracing.observe("load-video", new_trace=True, session_id=request.sid,
+                         video_id=extract_video_id(request.url),
+                         input={"url": request.url, "refresh": request.refresh}) as trace:
+        res = await _transcribe(request, trace.trace_id)
+        trace.update(output={"title": res.title, "segments": len(res.segments),
+                             "visual_moments": len(res.visual_segments),
+                             "language": res.detected_language, "from_saved_copy": res.from_cache,
+                             "notices": res.notices})
+        return res
+
+
+async def _transcribe(request: TranscribeRequest, trace_id: str | None) -> TranscriptResponse:
     try:
         wanted_id = extract_video_id(request.url)
         if wanted_id and not request.refresh:
             cached = await asyncio.to_thread(_safe, storage.get_video, wanted_id)
             if cached and (cached["segments"] or cached["visuals"]):
-                return await _serve_cached(request, cached)
+                return await _serve_cached(request, cached, trace_id)
 
         # Step 1: Metadata first — the visual analysis needs the video's length to cut
         # it into fixed windows (without it Gemini picks a few long, uneven moments).
         print(f"[API] Loading video: {request.url}")
         started = time.perf_counter()
-        video_info = await asyncio.to_thread(extract_video_info, request.url)
+        with tracing.observe("video-info", input={"url": request.url}) as step:
+            video_info = await asyncio.to_thread(extract_video_info, request.url)
+            step.update(output={"title": video_info["title"], "duration_s": video_info["duration"]})
         print(f"[API] Video: {video_info['title']} (duration: {video_info['duration']}s)", flush=True)
 
         # Step 2: Visual analysis and the audio transcript run at the same time.
@@ -494,7 +535,7 @@ async def transcribe_video(request: TranscribeRequest):
                       "transcript_source": transcript_result.get("source"),
                       "captions_blocked": bool(transcript_result.get("captions_blocked")),
                       "kept_saved_transcript": bool(kept_transcript_on),
-                      "vision_problem": vision.get("problem")})
+                      "vision_problem": vision.get("problem"), "trace_id": trace_id})
 
         # Step 5: Return combined response
         return TranscriptResponse(
@@ -525,6 +566,18 @@ async def transcribe_video(request: TranscribeRequest):
         raise _http_error(e, "Transcription failed")
 
 
+def _score_fact_check(trace_id: str | None, fc: dict | None) -> None:
+    """Save the summary's fact-check in Langfuse as 'summary_supported': the share of its
+    claims the transcript backs (1.0 = all). A skipped check gets no score."""
+    if not fc or fc.get("status") not in ("clean", "revised", "flagged"):
+        return
+    checked = int(fc.get("checked") or 0)
+    bad = len(fc.get("removed") or []) + len(fc.get("kept") or [])
+    value = 1.0 if not bad else (max(0.0, 1 - bad / checked) if checked else 0.0)
+    tracing.score(trace_id, "summary_supported", round(value, 3), data_type="NUMERIC",
+                  comment=f"{fc['status']}: {checked} claims checked, {bad} unsupported")
+
+
 @app.post("/api/summarize", response_model=SummarizeResponse)
 def summarize_video(request: SummarizeRequest):
     """
@@ -535,9 +588,15 @@ def summarize_video(request: SummarizeRequest):
         print(f"[API] Summarizing transcript up to {request.pause_time:.1f}s "
               f"({len(request.segments)} total segments, fact_check={request.fact_check})")
 
-        res = summarize_with_check(
-            request.segments, request.pause_time, request.visual_segments, request.fact_check
-        )
+        with tracing.observe("summary", new_trace=True, session_id=request.sid, video_id=request.video_id,
+                             input={"video": request.video_title, "pause_time": request.pause_time},
+                             metadata={"fact_check_in_same_request": request.fact_check}) as trace:
+            res = summarize_with_check(
+                request.segments, request.pause_time, request.visual_segments, request.fact_check
+            )
+            trace.update(output=res["summary"])
+        if res.get("fact_check"):
+            _score_fact_check(trace.trace_id, res["fact_check"])
         segments_used = len([s for s in request.segments if s["start"] <= request.pause_time])
 
         print(f"[API] Summary generated ({segments_used} segments used)")
@@ -548,7 +607,8 @@ def summarize_video(request: SummarizeRequest):
                    answer=res["summary"], model=res.get("model"), latency_ms=res.get("latency_ms"),
                    prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
                    requests=res.get("requests"),
-                   extra={"pause_time": request.pause_time, "fact_check": res.get("fact_check")})
+                   extra={"pause_time": request.pause_time, "fact_check": res.get("fact_check"),
+                          "trace_id": trace.trace_id})
 
         return SummarizeResponse(
             summary=res["summary"],
@@ -556,6 +616,7 @@ def summarize_video(request: SummarizeRequest):
             segments_used=segments_used,
             fact_check=res.get("fact_check"),
             event_id=event_id,
+            trace_id=trace.trace_id,
         )
 
     except ValueError as e:
@@ -572,7 +633,11 @@ def fact_check_endpoint(request: FactCheckRequest):
     checks it here, because on Groq's free tier the check often has to wait for the
     per-minute limit). Never fails: a check that can't run comes back as "skipped".
     """
-    fc = fact_check_for(request.summary, request.segments, request.pause_time, request.visual_segments)
+    with tracing.observe("fact-check", as_type="evaluator", trace_id=request.trace_id,
+                         input={"summary": request.summary}) as step:
+        fc = fact_check_for(request.summary, request.segments, request.pause_time, request.visual_segments)
+        step.update(output={k: fc.get(k) for k in ("status", "checked", "removed", "kept", "reason")})
+    _score_fact_check(request.trace_id, fc)
     usage = {k: fc.pop(k, None) for k in ("prompt_tokens", "completion_tokens", "latency_ms", "model", "requests")}
     summary = fc.pop("summary")
     print(f"[API] Fact-check: {fc.get('status')} ({usage.get('requests')} requests, {usage.get('latency_ms')} ms)")
@@ -596,30 +661,66 @@ def chat_about_video(request: ChatRequest):
 
         history = [{"role": m.role, "content": m.content} for m in request.chat_history]
 
-        res = chat_with_sources(
-            question=request.question,
-            segments=request.segments,
-            pause_time=request.pause_time,
-            chat_history=history,
-            visual_segments=request.visual_segments,
-        )
+        with tracing.observe("chat", new_trace=True, session_id=request.sid, video_id=request.video_id,
+                             input={"question": request.question, "video": request.video_title,
+                                    "pause_time": request.pause_time,
+                                    "earlier_messages": len(history)}) as trace:
+            res = chat_with_sources(
+                question=request.question,
+                segments=request.segments,
+                pause_time=request.pause_time,
+                chat_history=history,
+                visual_segments=request.visual_segments,
+            )
+            trace.update(output={"answer": res["answer"], "sources": res["sources"]})
 
         print(f"[API] Chat answer generated ({len(res['answer'])} chars, {len(res['sources'])} sources)")
 
-        _audit("chat", sid=request.sid, video_id=request.video_id, video_title=request.video_title,
+        event_id = _audit("chat", sid=request.sid, video_id=request.video_id, video_title=request.video_title,
                question=request.question, answer=res["answer"], sources=res["sources"],
                model=res.get("model"), latency_ms=res.get("latency_ms"),
                prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
                requests=res.get("requests"),
-               extra={"pause_time": request.pause_time})
+               extra={"pause_time": request.pause_time, "trace_id": trace.trace_id})
 
-        return ChatResponse(answer=res["answer"], sources=res["sources"])
+        return ChatResponse(answer=res["answer"], sources=res["sources"],
+                            event_id=event_id, trace_id=trace.trace_id)
 
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         print(f"[API] Chat error: {type(e).__name__}: {e}")
         raise _http_error(e, "Chat failed")
+
+
+@app.post("/api/chat/check", response_model=ChatCheckResponse)
+def chat_check(request: ChatCheckRequest):
+    """
+    Check a chat answer that is already on screen against the transcript lines it cites
+    (a second, small AI request). The result is shown under the answer, added to the
+    answer's audit row and saved in Langfuse as the 'answer_supported' score.
+    Never fails: a check that can't run comes back as "skipped".
+    """
+    with tracing.observe("support-check", as_type="evaluator", trace_id=request.trace_id,
+                         input={"question": request.question, "answer": request.answer,
+                                "sources": request.sources}) as step:
+        res = check_answer_support(request.question, request.answer, request.sources,
+                                   request.segments, request.pause_time, request.visual_segments)
+        support = {k: res[k] for k in ("status", "score", "unsupported", "reason")}
+        step.update(output=support)
+    print(f"[API] Answer check: {support['status']} ({res.get('requests')} requests, {res.get('latency_ms')} ms)")
+
+    if support["score"] is not None:
+        tracing.score(request.trace_id, "answer_supported", support["score"], data_type="NUMERIC",
+                      comment=f"{support['status']}: {support['reason']}".strip(": "))
+    if request.event_id:
+        # The check runs after the answer is on screen, so its time is not added to the
+        # answer's time; its tokens and cost are.
+        usage = ([{"provider": "groq", "model": res.get("model"), "requests": res.get("requests"),
+                   "input_tokens": res.get("prompt_tokens"), "output_tokens": res.get("completion_tokens")}]
+                 if res.get("requests") else None)
+        _safe(storage.add_to_event, request.event_id, usage=usage, extra={"support": support})
+    return ChatCheckResponse(support=support)
 
 
 @app.post("/api/playlist", response_model=PlaylistResponse)
@@ -650,6 +751,13 @@ async def export_notes(request: ExportNotesRequest):
     The Groq notes call and the video-download + frame-extraction are independent,
     so they run concurrently to cut wall-clock time.
     """
+    with tracing.observe("export-notes", new_trace=True, video_id=extract_video_id(request.url),
+                         input={"url": request.url, "scope": request.scope,
+                                "pause_time": request.pause_time}) as trace:
+        return await _export_notes(request, trace)
+
+
+async def _export_notes(request: ExportNotesRequest, trace: tracing.Observation):
     try:
         video_info = await asyncio.to_thread(extract_video_info, request.url)
     except Exception as e:
@@ -711,9 +819,15 @@ async def export_notes(request: ExportNotesRequest):
             video_title=video_info.get("title") or "",
         )
 
+    async def _build_frames_traced() -> dict:
+        with tracing.observe("screenshots", input={"moments": len(timestamps)}) as step:
+            frames = await _build_frames()
+            step.update(output={"taken": len(frames), "problem": state["frames_problem"]})
+            return frames
+
     try:
         # Screenshots (download + ffmpeg) and the Groq notes call run in parallel.
-        frames, notes = await asyncio.gather(_build_frames(), _build_notes())
+        frames, notes = await asyncio.gather(_build_frames_traced(), _build_notes())
         pdf_bytes = await asyncio.to_thread(
             build_study_notes_pdf, notes, frames, video_info, scope_label
         )
@@ -735,6 +849,10 @@ async def export_notes(request: ExportNotesRequest):
     if timestamps and not frames:
         why = state["frames_problem"] or "the screenshots could not be taken"
         notices.append(f"⚠️ The PDF has no screenshots: {why}")
+
+    trace.update(output={"kind": notes.get("kind"), "sections": len(notes.get("sections") or []),
+                         "screenshots": len(frames), "pdf_kb": round(len(pdf_bytes) / 1024),
+                         "notices": notices})
 
     filename = f"study-notes-{video_info['id']}.pdf"
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'}

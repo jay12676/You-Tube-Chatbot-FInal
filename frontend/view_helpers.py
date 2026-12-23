@@ -152,6 +152,22 @@ def fact_check_note(fc: dict | None) -> tuple[str, str] | None:
     return "info", "ℹ️ Fact-check was skipped" + (f" ({fc['reason']})." if fc.get("reason") else ".")
 
 
+def support_note(support: dict | None) -> str | None:
+    """One line under a chat answer saying whether the cited transcript lines back it."""
+    if not support:
+        return None
+    status, reason = support.get("status"), (support.get("reason") or "").strip()
+    if status == "supported":
+        return "✅ Checked: this answer is backed by the transcript lines below."
+    if status == "partly":
+        return "🟡 Partly backed: some of this answer isn't in the transcript lines below."
+    if status == "unsupported":
+        return "⚠️ Not backed: the transcript lines below don't say this — treat this answer with care."
+    if status == "no_sources":
+        return "ℹ️ This answer cites no transcript lines, so there was nothing to check."
+    return "ℹ️ Answer check skipped" + (f" ({reason})." if reason else ".")
+
+
 def prefer_ipv4(url: str) -> str:
     """Use 127.0.0.1 instead of 'localhost' for the backend address.
 

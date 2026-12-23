@@ -11,3 +11,4 @@ youtube-transcript-api
 google-genai
 fpdf2
 uharfbuzz
+langfuse>=5.3
