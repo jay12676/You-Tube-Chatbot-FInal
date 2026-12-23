@@ -207,6 +207,10 @@ def build():
         "AUDIT TRAIL: a page that logs every question, summary and video load — with answer "
         "speed, what each AI service used (Groq and Gemini tokens, Deepgram audio minutes) and "
         "an estimated cost.",
+        "ANSWER CHECK + FEEDBACK: each chat answer is checked against the lines it cites, and "
+        "viewers can rate it thumbs up / down.",
+        "LANGFUSE (optional): every AI request is traced with its prompt, tokens, cost and "
+        "scores, and a 15-question test set measures how often the chatbot is right.",
     ])
     h2(pdf, "Why is it different from YouTube's own AI?")
     body(pdf, "YouTube now has AI summaries and a chat tool, so we deliberately built things YouTube "
@@ -330,7 +334,9 @@ def build():
          "  chat_eval.py            runs it, grades it, saves a Langfuse experiment\n"
          "docs/DEMO.md              10-minute demo script: what to click, what to say\n"
          "tests/                    pytest suite (AI services mocked, no network)\n"
-         "data/app.db             the database (created on first run, gitignored)\n"
+         "scripts/build_explanation_pdf.py   builds this PDF\n"
+         "data/app.db               the database (created on first run, gitignored)\n"
+         "data/evals/               saved test-set reports (gitignored)\n"
          "assets/fonts/DejaVuSans.ttf   Unicode font bundled for PDFs (Latin etc.)\n"
          "assets/fonts/NotoSansDevanagari-*   Hindi fallback font + its OFL license\n"
          "assets/fonts/NotoSans<Script>-*     Tamil, Arabic, Thai... fallback fonts\n"
@@ -347,6 +353,12 @@ def build():
         "(default Groq model: openai/gpt-oss-120b; default Gemini model: gemini-flash-latest; "
         "default Deepgram model: nova-3).",
         "DEEPGRAM_LANGUAGE — optional, nova-3 only: 'multi' (default) or a fixed code like ta/hi/en.",
+        "DEEPGRAM_CHUNK_DURATION_SEC (300) — optional; audio chunk length for parallel "
+        "speech-to-text.",
+        "FONT_CACHE_DIR (data/fonts) — optional; where the downloaded Chinese/Japanese/Korean "
+        "PDF fonts are kept.",
+        "BACKEND_URL (http://localhost:8011) — optional, read by the FRONTEND; where it finds "
+        "the backend (localhost is rewritten to 127.0.0.1, see Phase 10).",
         "YTDLP_COOKIES_B64, YTDLP_PROXY — optional; help yt-dlp on servers YouTube treats as bots.",
         "APP_DB_PATH, CACHE_TTL_DAYS (30), AUDIT_RETENTION_DAYS (90) — optional; where the "
         "database lives, how long saved copies are reused, how long history is kept.",
@@ -378,7 +390,8 @@ def build():
               "    start: float\n"
               "    end: float\n"
               "    label: str\n"
-              "    description: str")
+              "    description: str\n"
+              "    frame: float | None = None   # the second that best shows it")
     h2(pdf, "The routes (endpoints)")
     bullets(pdf, [
         "/api/transcribe    — load a video: transcript + visual moments (from the saved copy "
@@ -404,9 +417,12 @@ def build():
     ])
     body(pdf, "A route reads the validated request, calls the right service(s), wraps the result, and "
               "handles errors via HTTPException. The intelligence lives in the services.")
-    body(pdf, "Every route also writes an audit event. Storage calls are wrapped so that a broken or "
-              "locked database is logged and ignored — the database can never break transcribe, "
-              "summary or chat. On start-up, a lifespan hook deletes audit history older than 90 days.")
+    body(pdf, "Each video load (transcribe or cache_hit), summary and question writes an audit "
+              "event; the checks and feedback are added to that same event. Storage calls are "
+              "wrapped so that a broken or locked database is logged and ignored — the database can "
+              "never break transcribe, summary or chat. A lifespan hook deletes audit history older "
+              "than AUDIT_RETENTION_DAYS (90) on start-up, and sends any Langfuse traces still "
+              "queued on shut-down.")
 
     # ---------------- Phase 6 ----------------
     pdf.add_page()
@@ -490,8 +506,9 @@ def build():
               "never on quota errors), and graceful empty [] on any other failure so it never "
               "breaks transcribe. When no visuals come back, the UI says so.")
     h2(pdf, "6.5  groq_service.py (LLM)")
-    body(pdf, "summarize_transcript and chat_with_context share _build_context, which interleaves "
-              "spoken lines and [VISUAL ...] lines chronologically up to the pause. "
+    body(pdf, "summarize_transcript uses _build_context, which interleaves spoken lines and "
+              "[VISUAL ...] lines chronologically up to the pause; chat (chat_with_sources) uses "
+              "_build_indexed_context, the same lines but numbered so answers can cite them. "
               "generate_study_notes builds 'units' (one per visual moment, or transcript chunks if "
               "none), attaches the narration spoken during each, and asks Groq (JSON mode) to enrich "
               "each unit BY INDEX with a teaching note. The model first decides the video's KIND (it also "
@@ -503,7 +520,10 @@ def build():
               "must end its answer with 'SOURCES: 12, 15'. Code then splits that marker off, looks the "
               "numbers up, and returns each source's real time and text (max 5). The parser is "
               "deliberately forgiving: real answers put the marker inline at the end of a sentence or in "
-              "bold, so it searches from the end and only accepts a tail that is nothing but numbers.")
+              "bold, so it searches from the end and only accepts a tail that is nothing but numbers. "
+              "If nothing is left once the marker is removed (the model sometimes writes ONLY "
+              "'SOURCES: none' for an off-topic question), the answer becomes 'The video doesn't "
+              "mention this, so I can't answer it from the video.' instead of a blank or the marker.")
     body(pdf, "FACT-CHECK: after the summary is written, a second call gets the same context and the "
               "summary, and returns JSON listing the EXACT QUOTES of statements the context does not "
               "support. The model never rewrites the summary — plain code deletes those quotes (a "
@@ -825,7 +845,7 @@ def build():
     # ---------------- Phase 10 (NEW: dedicated performance/latency) ----------------
     pdf.add_page()
     h1(pdf, "Phase 10 — Performance & Latency")
-    body(pdf, "Latency was a first-class concern. Four techniques keep the app feeling instant even "
+    body(pdf, "Latency was a first-class concern. Six techniques keep the app feeling instant even "
               "though it orchestrates several slow AI services.")
     h2(pdf, "1) Captions-first fast path")
     body(pdf, "Most videos have YouTube captions, which are free and return instantly. We only "
@@ -927,9 +947,15 @@ def build():
               "never touch the real data/app.db.")
     body(pdf, "198 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
-              "new features were also driven end to end in headless Chrome (22 of 22 checks passed, "
-              "including: summary shown while its check is still running, the check result replacing "
-              "it, and a chat answer using a later pause at 5:00).")
+              "new features were also driven end to end in headless Chrome over several runs (19 of 19, "
+              "22 of 22 and, latest, 27 of 27 checks passed — including: summary shown while its check "
+              "is still running, the check result replacing it, a chat answer using a later pause at "
+              "5:00, and the answer check and audit Check column).")
+    body(pdf, "Beyond the unit tests, answer QUALITY is measured by the chatbot test set "
+              "(evals/, section 6.9): 15 real questions to the real chatbot, graded against known "
+              "answers — 12 of 15 on the first run, 15 of 15 after the fixes it led to. It is run "
+              "by hand (python -m evals.chat_eval), not with pytest, because it spends real Groq "
+              "requests.")
 
     # ---------------- Phase 12 (Run) ----------------
     pdf.add_page()
@@ -941,6 +967,7 @@ def build():
               "# Install ffmpeg; ensure 'ffmpeg' & 'ffprobe' on PATH\n"
               "# Install Node.js (or deno) - yt-dlp needs a JS runtime for downloads\n"
               "# Create backend/.env: DEEPGRAM_API_KEY, GROQ_API_KEY, GEMINI_API_KEY\n"
+              "# (optional) LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY for tracing\n"
               "\n"
               "# Later, keep the downloader current (old yt-dlp => HTTP 403):\n"
               "pip install -U \"yt-dlp[default]\"")
@@ -952,10 +979,16 @@ def build():
               "venv\\Scripts\\streamlit run frontend/app.py --server.port 8502")
     body(pdf, "Open  http://localhost:8502  (8501 may already belong to another app on your "
               "machine; if the page isn't this project, use a free port.)")
+    body(pdf, "Note: --host 0.0.0.0 lets other devices on the same Wi-Fi reach the backend, and "
+              "its DELETE endpoints have no login. For use on this computer only, "
+              "--host 127.0.0.1 is the safer choice; the app works the same.")
     h2(pdf, "Useful checks")
     code(pdf, "http://localhost:8011/api/health     # backend health\n"
               "http://localhost:8011/docs           # interactive API docs\n"
-              "python -m pytest tests/ -v           # run the tests")
+              "python -m pytest tests/ -v           # run the tests\n"
+              "python -m evals.chat_eval            # chatbot test set (~5 min, ~30 Groq requests)\n"
+              "python -m evals.chat_eval --limit 3 --local   # quick try, nothing sent to Langfuse\n"
+              "python scripts/build_explanation_pdf.py       # rebuild this PDF")
     body(pdf, "Windows: do NOT use uvicorn --reload; restart manually after edits. "
               "Tip: if uvicorn says '10048 / only one usage of each socket address', the backend is "
               "already running — check /api/health before starting another.")
@@ -1076,7 +1109,8 @@ def build():
        "(wrong) one. Fix: thin the moments ONCE in the backend (drop <1s duplicates, sample evenly to "
        "40) and feed that same list to both the Groq notes and the frame extractor. Sections and "
        "screenshots are now 1:1 — I verified 40 sections with 40 embedded images. It also shrinks "
-       "the Groq request, which removes the token-limit risk on long videos.")
+       "the Groq request. (The cap was later lowered from 40 to 20, because 40 moments no longer "
+       "fit gpt-oss-120b's 8,000 tokens a minute — see 'only 4 sections' below.)")
     qa(pdf, "The PDF came out text-only — screenshots silently never appeared. What was wrong?",
        "Every video download got HTTP 403, though metadata and captions worked (which hid the "
        "problem). The export is deliberately best-effort, so it swallowed the error and produced a "
@@ -1125,8 +1159,8 @@ def build():
        "paragraphs with a .txt download. Because the page only learns of a new pause when it "
        "reruns, each panel is an st.fragment(run_every=3s, later 5s) that re-reads the pause point — the "
        "video iframe sits outside it and isn't touched. Verified headlessly (no pause: nothing "
-       "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). Not "
-       "verified: how the 3-second refresh feels in a real browser.")
+       "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). The "
+       "refresh was later slowed to 5 seconds to stop the panels flickering (see section F).")
     qa(pdf, "Hindi words vanished from the exported PDF. Why, and how did you fix it?",
        "I loaded a Hindi Shark Tank video and exported its notes: the cover's 'Video:' line (the "
        "YouTube title) lost every Hindi word and Hindi in notes came out blank, with no error. Cause: "
@@ -1154,7 +1188,9 @@ def build():
        "browser. (7) The audit/cache DELETE endpoints have no login — fine on a backend bound to "
        "this computer, not if it were put online. (8) The cost on the audit page is an estimate "
        "from list prices; the Deepgram minutes path is covered by tests but was not run on a real "
-       "caption-less video (that would spend Deepgram credit). Fixed since an earlier version of this list: music tags and the "
+       "caption-less video (that would spend Deepgram credit). (9) There is no live site right "
+       "now: it runs on this computer. (10) The test set is small (15 questions, 3 videos), so "
+       "15 of 15 is a good sign, not proof. Fixed since an earlier version of this list: music tags and the "
        "deprecated components.html (see next answer).")
     qa(pdf, "What small polish items did you fix at the end?",
        "Three. (1) Captions contain non-speech tags like [♪♪♪], [Music] or the Hindi-language equivalent that "
@@ -1165,18 +1201,20 @@ def build():
        "all PDF text is now left-aligned. (3) Streamlit said components.html would be removed after "
        "2026-06-01 (already past), so the player now uses st.iframe: both enqueue the same iframe "
        "element with srcdoc and the same sandbox, and the player page already hides its own "
-       "scrollbars. Backend restarted and a real export re-run to confirm; 64 tests pass.")
+       "scrollbars. Backend restarted and a real export re-run to confirm; all tests passed "
+       "(64 at that time).")
 
     pdf.add_page()
     qa(pdf, "The notes just described the screen ('an image appears'). How did you make them teach?",
        "For each visual moment I gather the NARRATION spoken during its time window and pass that to "
        "the LLM, instructing it to explain the CONCEPT from the narration and interpret what the "
        "diagram INDICATES — not describe pixels. The result reads like real revision notes.")
-    qa(pdf, "A long video's notes request hit Groq's 12k-tokens-per-minute limit (HTTP 413). Fix?",
+    qa(pdf, "A long video's notes request hit Groq's tokens-per-minute limit (HTTP 413). Fix? "
+            "(This was on the older llama model, 12,000 a minute; gpt-oss-120b allows 8,000.)",
        "I trimmed the per-moment narration sent to the model and lowered max_tokens so the whole "
        "request stays under the free-tier limit; if it still fails, it falls back to using the raw "
        "narration as the note. Trimming alone didn't scale with the NUMBER of moments, so the backend "
-       "now also caps the moments at 40 before the request is built.")
+       "now also caps the moments before the request is built (40 then, 20 now).")
     qa(pdf, "Summary, chat and notes suddenly all failed with a 404 'model_not_found'. Why?",
        "Groq retired llama-3.3-70b-versatile for this key. The model name was also pinned in "
        ".env, which overrides the code default — so changing only the default would not have helped "
@@ -1190,7 +1228,8 @@ def build():
        "unescaped model output inside HTML. Fix: render it with native st.markdown (no "
        "unsafe_allow_html) inside a bordered container; the video title is HTML-escaped. Streamlit "
        "strips <script>, but unescaped model/title text could still inject layout or links.")
-    qa(pdf, "On the deployed site two people used it at once. What could go wrong?",
+    qa(pdf, "When the app was online (on an earlier server, now shut down), two people used it at "
+            "once. What could go wrong?",
        "The 'where did you pause' value was ONE global variable on the server, so user B's pause "
        "overwrote user A's — A's summary or 'Up to pause point' export would silently use B's time. "
        "Fix: the browser session gets a random id; the player and the UI send it with every "
@@ -1224,7 +1263,9 @@ def build():
        "It's RAG: the system prompt instructs the model to answer ONLY from the provided transcript "
        "+ visual context, and to say so honestly if the answer isn't there. The context is also "
        "scoped up to the pause point, which doubles as a no-spoiler feature. On top of that, each "
-       "answer now shows its SOURCES, so the user can click and check it against the video.")
+       "answer now shows its SOURCES, so the user can click and check it against the video; a "
+       "second request checks the answer against those lines; summaries are fact-checked; and a "
+       "15-question test set measures how often the answers are right (15 of 15 on the last run).")
 
     pdf.add_page()
     h2(pdf, "F. UI polish, trust & memory features")
