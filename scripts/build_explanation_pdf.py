@@ -588,13 +588,21 @@ def build():
         "with audio seconds and cost), gemini-visuals (tokens, cost, how many moments), and each "
         "Groq request — summary, fact-check, chat-answer, support-check, study-notes — with its "
         "messages, settings, answer, tokens and estimated cost.",
-        "The answer check and the summary fact-check JOIN the original trace (by its trace id, "
-        "which the app passes back), and are saved as SCORES: answer_supported (1 / 0.5 / 0) and "
+        "The answer check and the summary fact-check JOIN the original trace and nest INSIDE "
+        "its first step: the backend returns the trace id AND that step's id (trace_span_id), "
+        "the app sends both back with the check, and the check is attached under that step. "
+        "They are also saved as SCORES: answer_supported (1 / 0.5 / 0) and "
         "summary_supported (the share of the summary's claims that the fact-check found backed).",
         "observe() is one small context manager used everywhere. Without keys it does nothing. "
         "Any error inside tracing is printed once and ignored, a failed step is marked ERROR but "
         "the app's own error still reaches the caller, and the library sends data in the "
         "background, so an unreachable Langfuse never slows or breaks a request.",
+        "Nesting gotcha: the check runs in a SECOND request, after the 'chat' step has already "
+        "ended, so the Langfuse library flags it as a new top-level step (two internal 'root' "
+        "flags: one for steps joined by trace id, one for steps whose parent it can't see) and "
+        "it showed up as its own row. We know the real parent, so those two flags are cleared "
+        "on the check; verified against Langfuse Cloud that support-check is now a child of "
+        "chat and not a root.",
         "Uses Langfuse's Python SDK v5 (built on OpenTelemetry). Parallel work (Gemini next to "
         "the transcript, Deepgram chunks) still nests correctly, because asyncio tasks and "
         "to_thread copy the current trace context.",
@@ -830,7 +838,9 @@ def build():
         "test_tracing.py — off without keys or with LANGFUSE_TRACING=off, app errors still raised, "
         "a broken Langfuse never breaks a request, and (with the real library writing to memory) "
         "a question and its check form ONE trace with session, video, tokens, cost and the "
-        "answer_supported score; summary_supported is the share of backed claims.",
+        "answer_supported score, with the check nested inside 'chat' and not flagged as a "
+        "root; the summary's fact-check nests inside 'summary'; summary_supported is the share "
+        "of backed claims.",
         "test_friendly_errors.py — Groq/Gemini/Deepgram/YouTube limits → one sentence and 429, "
         "unknown errors unchanged, and the export's X-Notices header.",
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
@@ -861,7 +871,7 @@ def build():
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "184 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
+    body(pdf, "185 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome (22 of 22 checks passed, "
               "including: summary shown while its check is still running, the check result replacing "
@@ -1327,7 +1337,10 @@ def build():
        "each Groq request) on a timeline, and quality scores with charts. So when an answer is "
        "wrong I can see whether the AI got the wrong lines or misread the right ones. It is "
        "optional (off without keys), on the free plan (50,000 units a month, far more than the "
-       "Groq free tier can use), and built so it can never break or slow the app.")
+       "Groq free tier can use), and built so it can never break or slow the app. One thing I "
+       "had to fix after seeing real traces: the check ran in a second request, so Langfuse "
+       "showed it as a separate row; passing back the step id and clearing the library's "
+       "'root' flags put it inside its question, one row per question.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",
