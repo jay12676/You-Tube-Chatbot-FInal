@@ -290,6 +290,7 @@ def build():
         ("uharfbuzz", "Text shaping: joins Hindi/Devanagari letters and vowel signs correctly in the PDF."),
         ("ffmpeg", "Splits audio into chunks (Deepgram) and grabs frame screenshots (notes)."),
         ("SQLite (sqlite3)", "A database in a single file, built into Python. Stores saved transcripts and the audit trail — no server to install."),
+        ("Langfuse (optional)", "AI tracing: every AI request shows up on Langfuse's website as a timeline with its prompt, answer, tokens, cost and time, and the answer checks are saved there as quality scores. Free 'Hobby' plan; off unless its keys are set."),
         ("pytest", "Runs the automated tests."),
     ]
     for name, desc in pairs:
@@ -314,10 +315,11 @@ def build():
          "    deepgram_service.py   Speech-to-text fallback (parallel chunks)\n"
          "    youtube_service.py    yt-dlp: metadata, audio/video download, playlist\n"
          "    vision_service.py     Gemini: on-screen visual moments\n"
-         "    groq_service.py       summary + fact-check, chat + sources, notes\n"
+         "    groq_service.py       summary + fact-check, chat + sources + check, notes\n"
          "    notes_service.py      ffmpeg frames + PDF study-pack builder\n"
          "    storage.py            SQLite: saved transcripts + audit trail\n"
          "    friendly_errors.py    rate limits/quota errors -> one plain sentence\n"
+         "    tracing.py            optional Langfuse tracing (does nothing without keys)\n"
          "frontend/\n"
          "  app.py                  Streamlit UI (player, timeline, chat, export)\n"
          "  view_helpers.py         small pure helpers (HTML, text), unit-tested\n"
@@ -341,7 +343,11 @@ def build():
         "YTDLP_COOKIES_B64, YTDLP_PROXY — optional; help yt-dlp on servers YouTube treats as bots.",
         "APP_DB_PATH, CACHE_TTL_DAYS (30), AUDIT_RETENTION_DAYS (90) — optional; where the "
         "database lives, how long saved copies are reused, how long history is kept.",
-        "FACT_CHECK_EFFORT (low) — optional; how hard the model thinks during the fact-check.",
+        "FACT_CHECK_EFFORT (low) — optional; how hard the model thinks during the fact-check "
+        "and the chat answer check.",
+        "LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY — optional; turn on Langfuse tracing. "
+        "LANGFUSE_BASE_URL picks the server (default EU cloud; US: https://us.cloud.langfuse.com); "
+        "LANGFUSE_TRACING=off pauses it while keeping the keys.",
         "GROQ_PRICE_*, GEMINI_PRICE_*, GEMINI_LITE_PRICE_*, DEEPGRAM_PRICE_PER_MIN — optional; "
         "paid-plan list prices used only for the audit page's cost estimate.",
     ])
@@ -374,7 +380,10 @@ def build():
         "the check, and gets back the audit row's id)",
         "/api/fact_check    — fact-check a summary that is already on screen; waits out Groq's "
         "per-minute limit and adds the result to the summary's audit row",
-        "/api/chat          — answer a question (RAG) plus the sources it used",
+        "/api/chat          — answer a question (RAG) plus the sources it used, its audit row "
+        "id and its Langfuse trace id",
+        "/api/chat/check    — check an answer that is already on screen against the lines it "
+        "cites; adds the result to the answer's audit row and Langfuse trace",
         "/api/audit, /api/audit/stats — the logged events and their totals; DELETE /api/audit "
         "clears the history",
         "/api/cache, DELETE /api/cache/{video_id} — list or delete saved videos",
@@ -499,6 +508,16 @@ def build():
               "is not waited for, because it resets hours later; the check is skipped with a plain "
               "reason instead. A refused request is not counted as a request (Groq never processed "
               "it), but the waiting time is counted as time taken.")
+    body(pdf, "ANSWER CHECK (check_answer_support): after a chat answer is on screen, a second small "
+              "request asks: are the transcript lines this answer cites enough to back it? The "
+              "checker sees only the cited lines plus the line before and after each (cited ones "
+              "marked *), not the whole transcript, so it is cheap (about 3,000 tokens for a real "
+              "answer, under a second) and stays inside Groq's per-minute limit. It answers JSON: "
+              "verdict 'supported' (score 1), 'partly' (0.5) or 'unsupported' (0), the parts that are "
+              "not backed, and one reason. An answer that cites no lines ('the video doesn't say') is "
+              "'no_sources' and no request is made. Like the fact-check it never raises: unreadable "
+              "JSON is retried once, one per-minute rate limit is waited out, a daily limit or any "
+              "other error gives 'skipped' with a plain reason.")
     h2(pdf, "6.6  notes_service.py")
     body(pdf, "extract_frames: ffmpeg grabs one screenshot per visual moment, 4 at a time, from "
               "either the HLS stream (fast path) or a downloaded file (fallback). Each moment is "
@@ -557,6 +576,31 @@ def build():
         "Search uses SQL LIKE with % and _ escaped, so typing '50%' searches for '50%'.",
         "The database holds people's questions, so data/ is gitignored and history auto-expires.",
     ])
+    h2(pdf, "6.8  tracing.py (Langfuse, optional)")
+    body(pdf, "Langfuse is a tool made for AI apps: it records each AI request as a timeline (prompt, "
+              "answer, tokens, cost, time) and stores quality scores. Our own audit trail already "
+              "records WHAT happened and what it cost; Langfuse adds the exact prompt the AI was "
+              "given, every step inside one action, the scores, and charts over time.")
+    bullets(pdf, [
+        "One TRACE per user action: load-video, summary, chat, export-notes. It carries the "
+        "browser session id (so one person's questions group together) and the video id.",
+        "Steps inside it: video-info, youtube-captions, download-audio, deepgram (one per chunk, "
+        "with audio seconds and cost), gemini-visuals (tokens, cost, how many moments), and each "
+        "Groq request — summary, fact-check, chat-answer, support-check, study-notes — with its "
+        "messages, settings, answer, tokens and estimated cost.",
+        "The answer check and the summary fact-check JOIN the original trace (by its trace id, "
+        "which the app passes back), and are saved as SCORES: answer_supported (1 / 0.5 / 0) and "
+        "summary_supported (the share of the summary's claims that the fact-check found backed).",
+        "observe() is one small context manager used everywhere. Without keys it does nothing. "
+        "Any error inside tracing is printed once and ignored, a failed step is marked ERROR but "
+        "the app's own error still reaches the caller, and the library sends data in the "
+        "background, so an unreachable Langfuse never slows or breaks a request.",
+        "Uses Langfuse's Python SDK v5 (built on OpenTelemetry). Parallel work (Gemini next to "
+        "the transcript, Deepgram chunks) still nests correctly, because asyncio tasks and "
+        "to_thread copy the current trace context.",
+        "Privacy: traces contain questions and transcripts, so they live on Langfuse's servers "
+        "(or your own, if self-hosted). Tests switch tracing off, so test data is never sent.",
+    ])
 
     # ---------------- Phase 7 ----------------
     pdf.add_page()
@@ -610,6 +654,13 @@ def build():
         "checked, 2 unsupported statements removed', and an expander listing what was removed (and "
         "anything flagged but kept). A checkbox (on by default) turns the check off. The 'pending' "
         "flag is cleared BEFORE the request, so an interrupted check is never sent twice.",
+        "Answer check in two steps, like the summary: the answer appears first with 'Checking this "
+        "answer against the transcript lines it used…' under it; then the fragment calls "
+        "/api/chat/check and a one-line result replaces it — 'Checked: this answer is backed by "
+        "the transcript lines below' (green tick), 'Partly backed' (yellow), 'Not backed — treat "
+        "with care' (warning) or 'no lines cited' (info) — with an expander listing the parts that aren't backed. The check runs "
+        "AFTER the input box is drawn, so you can type the next question while it runs. A "
+        "checkbox (on by default) turns it off.",
         "Chat follows the LATEST pause: each question reads the live pause point from the "
         "backend (falling back to the summary's), so after watching on and pausing again you can "
         "ask about the new part without pressing 'Get AI Summary'. Each answer shows "
@@ -620,8 +671,8 @@ def build():
         "total (Questions + Summaries + Transcribed + Saved copy used), average answer time "
         "(chat and summaries only), estimated cost, a 'What each AI service used' row (Groq "
         "tokens, Gemini tokens, Deepgram minutes), charts per day, search/type/video filters, a "
-        "table with an 'AI used' and an 'Audio (min)' column and CSV download, one-event detail "
-        "(sources, fact-check, per-service usage), a 'delete history' button behind a confirm "
+        "table with 'Check', 'AI used' and 'Audio (min)' columns and CSV download, one-event detail "
+        "(sources, fact-check, answer check, per-service usage, Langfuse trace id), a 'delete history' button behind a confirm "
         "box, and a Saved videos tab with delete buttons. Empty cells show '—', not 'None'; with "
         "only one day of data the answer-time chart shows bars, since a line needs two points.",
         "The AI summary is rendered with native st.markdown (bold, nested bullets) and never as raw "
@@ -652,8 +703,10 @@ def build():
               "groq_service builds the chronological spoken+visual context and asks Groq. Chat is "
               "grounded ONLY in that context (RAG). The summary is shown first, then fact-checked in "
               "a second request whose result is added to the same audit row; the chat answer comes "
-              "back with its sources and uses the latest pause point. Both are logged to the audit "
-              "trail with timing, requests and token counts.")
+              "back with its sources and uses the latest pause point, then is checked against the "
+              "lines it cites in a second request (its tokens are added to the same audit row, its "
+              "time is not). Both are logged to the audit trail with timing, requests and token "
+              "counts, and, with Langfuse keys, traced with the checks saved as scores.")
     h2(pdf, "Flow D — Export Study Notes (PDF)")
     bullets(pdf, [
         "Pick scope, click Generate. 'Up to pause point' uses the live backend pause time.",
@@ -771,6 +824,13 @@ def build():
         "test_transcribe_notices.py — the messages after a blocked/near-empty transcript or a "
         "Gemini daily limit, a good saved copy kept, junk not saved, Gemini given the length, "
         "and mislabelled captions and old saved copies shown with the right language.",
+        "test_support_check.py — the cited lines plus neighbours, no request without sources, "
+        "verdict → score, unreadable/unclear answers skipped, one rate limit waited out, daily "
+        "limits and crashes never raise, and the audit row gets the check's tokens but not its time.",
+        "test_tracing.py — off without keys or with LANGFUSE_TRACING=off, app errors still raised, "
+        "a broken Langfuse never breaks a request, and (with the real library writing to memory) "
+        "a question and its check form ONE trace with session, video, tokens, cost and the "
+        "answer_supported score; summary_supported is the share of backed claims.",
         "test_friendly_errors.py — Groq/Gemini/Deepgram/YouTube limits → one sentence and 429, "
         "unknown errors unchanged, and the export's X-Notices header.",
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
@@ -801,7 +861,7 @@ def build():
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "167 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
+    body(pdf, "184 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome (22 of 22 checks passed, "
               "including: summary shown while its check is still running, the check result replacing "
@@ -856,6 +916,9 @@ def build():
         ("SQLite", "A complete database stored in one file; Python can use it with no extra install."),
         ("Audit trail", "A log of who asked what, when, and what came back — for review and cost tracking."),
         ("Fact-check", "A second AI pass that checks the summary against the transcript and removes unsupported claims."),
+        ("Answer check", "A second, small AI pass that says whether a chat answer is backed by the transcript lines it cites."),
+        ("Tracing / trace", "A recorded timeline of one action and every step inside it (here: in Langfuse)."),
+        ("Score / evaluator", "A number saved on a trace that says how good the result was (e.g. answer_supported = 1)."),
     ]
     for term, desc in gloss:
         pdf.set_font("Deja", "B", 10.3); pdf.set_text_color(*DARK)
@@ -1248,6 +1311,23 @@ def build():
        "loaded, so the Short showed TA straight away with no re-transcribe and no AI quota. "
        "Hindi/Marathi, Arabic/Urdu, Chinese and Latin-script languages are left alone, since "
        "their script is shared.")
+    qa(pdf, "How do you know your chatbot's answers are any good?",
+       "Every answer cites the transcript lines it used, and a second small AI request checks "
+       "whether those lines really back it: backed (1), partly (0.5) or not backed (0). The "
+       "result is shown under the answer, kept in the audit trail, and saved in Langfuse as the "
+       "answer_supported score, next to summary_supported for summaries. Langfuse then charts "
+       "those scores over time, so a prompt change that makes answers worse shows up. In a real "
+       "test, an answer naming 'The House Party by Savar' was checked against its 5 cited lines "
+       "and scored 1 in under a second; a browser run passed 27 of 27 checks. Limits: the check "
+       "judges only the lines the answer cites (an answer drawing on other lines may be marked "
+       "'partly'), and it is a second opinion, not proof.")
+    qa(pdf, "You already had an audit trail. Why add Langfuse?",
+       "The audit trail says WHAT happened and what it cost. Langfuse shows HOW: the exact "
+       "prompt sent to the AI, every step inside one action (captions, Deepgram chunks, Gemini, "
+       "each Groq request) on a timeline, and quality scores with charts. So when an answer is "
+       "wrong I can see whether the AI got the wrong lines or misread the right ones. It is "
+       "optional (off without keys), on the free plan (50,000 units a month, far more than the "
+       "Groq free tier can use), and built so it can never break or slow the app.")
 
     pdf.add_page()
     qa(pdf, "What was the trickiest non-obvious bug?",
