@@ -285,7 +285,8 @@ def build():
         ("youtube-transcript-api", "Fetches YouTube's own captions (fast, free, accurate)."),
         ("Deepgram (Nova-3, multi-language)", "Speech-to-text FALLBACK when a video has no captions."),
         ("Groq (gpt-oss-120b)", "The LLM: writes summaries, answers chat, generates study notes. Very fast. The model is configurable (GROQ_MODEL) because Groq retires models over time."),
-        ("Google Gemini (flash)", "The VISION model: 'watches' the video and describes what's on screen."),
+        ("Google Gemini (flash)", "The VISION model: 'watches' the video and describes what's on screen. "
+         "Default model: gemini-flash-latest (set GEMINI_VISION_MODEL to change it)."),
         ("fpdf2", "Builds the PDF study pack in pure Python."),
         ("uharfbuzz", "Text shaping: joins Hindi/Devanagari letters and vowel signs correctly in the PDF."),
         ("ffmpeg", "Splits audio into chunks (Deepgram) and grabs frame screenshots (notes)."),
@@ -343,7 +344,8 @@ def build():
         "DEEPGRAM_API_KEY, GROQ_API_KEY — required.",
         "GEMINI_API_KEY — optional; without it the app runs audio-only (no visuals).",
         "GROQ_MODEL, GEMINI_VISION_MODEL, DEEPGRAM_MODEL — optional model overrides "
-        "(default Groq model: openai/gpt-oss-120b; default Deepgram model: nova-3).",
+        "(default Groq model: openai/gpt-oss-120b; default Gemini model: gemini-flash-latest; "
+        "default Deepgram model: nova-3).",
         "DEEPGRAM_LANGUAGE — optional, nova-3 only: 'multi' (default) or a fixed code like ta/hi/en.",
         "YTDLP_COOKIES_B64, YTDLP_PROXY — optional; help yt-dlp on servers YouTube treats as bots.",
         "APP_DB_PATH, CACHE_TTL_DAYS (30), AUDIT_RETENTION_DAYS (90) — optional; where the "
@@ -473,6 +475,10 @@ def build():
               "service auto-detects deno / node / bun and enables the first one found. Cookies and "
               "a proxy (YTDLP_COOKIES_B64 / YTDLP_PROXY) apply to playlists too.")
     h2(pdf, "6.4  vision_service.py (Gemini)")
+    body(pdf, "Model: gemini-flash-latest by default (Google's current Gemini Flash), set by "
+              "GEMINI_VISION_MODEL. Backup: if its free daily limit runs out, switch to "
+              "gemini-flash-lite-latest, which has its own separate quota and is cheaper; with no "
+              "key or no quota at all, the app keeps working audio-only.")
     body(pdf, "Sends the video URL to Gemini, gets JSON moments {timestamp, end, frame, label, "
               "description}. 'frame' is the second inside the moment where the description is most "
               "clearly visible; the study-notes screenshot is taken there, and it is ignored if it "
@@ -803,7 +809,8 @@ def build():
               "days.")
     h2(pdf, "Respecting free-tier limits")
     bullets(pdf, [
-        "Gemini: ~20 vision requests/day per model. Swap GEMINI_VISION_MODEL for a fresh quota. "
+        "Gemini: ~20 vision requests/day per model. Swap GEMINI_VISION_MODEL (e.g. from "
+        "gemini-flash-latest to gemini-flash-lite-latest) for a fresh quota. "
         "Transient 503 'high demand' errors are retried; quota errors are not.",
         "Groq (gpt-oss-120b, free tier): about 8,000 tokens per minute and 100 requests per day "
         "(read from Groq's own x-ratelimit headers). Notes are capped at 20 moments so the request "
