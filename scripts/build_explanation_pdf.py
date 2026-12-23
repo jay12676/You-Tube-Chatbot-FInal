@@ -289,8 +289,10 @@ def build():
         ("youtube-transcript-api", "Fetches YouTube's own captions (fast, free, accurate)."),
         ("Deepgram (Nova-3, multi-language)", "Speech-to-text FALLBACK when a video has no captions."),
         ("Groq (gpt-oss-120b)", "The LLM: writes summaries, answers chat, generates study notes. Very fast. The model is configurable (GROQ_MODEL) because Groq retires models over time."),
-        ("Google Gemini (flash)", "The VISION model: 'watches' the video and describes what's on screen. "
-         "Default model: gemini-flash-latest (set GEMINI_VISION_MODEL to change it)."),
+        ("Google Gemini (Flash / Flash-Lite)", "The VISION model: 'watches' the video and describes what's on screen. "
+         "The code's default is gemini-flash-latest; this project's own .env sets "
+         "GEMINI_VISION_MODEL=gemini-flash-lite-latest, so Flash-Lite is the model actually in use "
+         "(cheaper, with its own free quota)."),
         ("fpdf2", "Builds the PDF study pack in pure Python."),
         ("uharfbuzz", "Text shaping: joins Hindi/Devanagari letters and vowel signs correctly in the PDF."),
         ("ffmpeg", "Splits audio into chunks (Deepgram) and grabs frame screenshots (notes)."),
@@ -342,16 +344,25 @@ def build():
          "assets/fonts/NotoSans<Script>-*     Tamil, Arabic, Thai... fallback fonts\n"
          "data/fonts/               Chinese/Japanese/Korean fonts, downloaded once\n"
          "downloads/                Temp audio/video (auto-deleted)\n"
-         ".env                      Secret API keys (never committed)")
+         "backend/.env              API keys + settings (never committed)\n"
+         "frontend/.env             optional: BACKEND_URL (never committed)\n"
+         ".env.example              every setting, with comments (copy to backend/.env)\n"
+         "requirements.txt          everything (backend + frontend + pytest)\n"
+         "backend/requirements.txt, frontend/requirements.txt   per-part lists (the\n"
+         "                          backend one adds bgutil-ytdlp-pot-provider, a yt-dlp\n"
+         "                          plugin that helps on servers YouTube treats as bots)\n"
+         "README.md                 setup, features, API, settings")
     h2(pdf, "Configuration: the .env file")
-    body(pdf, "Secrets/settings live in a .env file (loaded by 'python-dotenv'). The code reads them "
-              "with os.getenv(...).")
+    body(pdf, "Secrets/settings live in .env files (loaded by 'python-dotenv'): the backend reads "
+              "backend/.env, the frontend reads frontend/.env (only BACKEND_URL). The code reads "
+              "them with os.getenv(...).")
     bullets(pdf, [
         "DEEPGRAM_API_KEY, GROQ_API_KEY — required.",
         "GEMINI_API_KEY — optional; without it the app runs audio-only (no visuals).",
         "GROQ_MODEL, GEMINI_VISION_MODEL, DEEPGRAM_MODEL — optional model overrides "
         "(default Groq model: openai/gpt-oss-120b; default Gemini model: gemini-flash-latest; "
-        "default Deepgram model: nova-3).",
+        "default Deepgram model: nova-3). This project's backend/.env keeps the Groq and "
+        "Deepgram defaults but sets GEMINI_VISION_MODEL=gemini-flash-lite-latest.",
         "DEEPGRAM_LANGUAGE — optional, nova-3 only: 'multi' (default) or a fixed code like ta/hi/en.",
         "DEEPGRAM_CHUNK_DURATION_SEC (300) — optional; audio chunk length for parallel "
         "speech-to-text.",
@@ -366,7 +377,7 @@ def build():
         "and the chat answer check.",
         "LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY — optional; turn on Langfuse tracing. "
         "LANGFUSE_BASE_URL picks the server (default EU cloud; US: https://us.cloud.langfuse.com); "
-        "LANGFUSE_TRACING=off pauses it while keeping the keys.",
+        "LANGFUSE_TRACING=off (or 0 / false / no) pauses it while keeping the keys.",
         "GROQ_PRICE_*, GEMINI_PRICE_*, GEMINI_LITE_PRICE_*, DEEPGRAM_PRICE_PER_MIN — optional; "
         "paid-plan list prices used only for the audit page's cost estimate.",
     ])
@@ -413,7 +424,8 @@ def build():
         "/api/playlist      — list all videos in a playlist",
         "/api/set_pause, /api/get_pause — remember where you paused (stored per browser "
         "session id, so several users don't overwrite each other)",
-        "/api/health        — check that API keys are configured",
+        "/api/health        — reports whether the Groq and Deepgram keys are set (it does not "
+        "check Gemini or Langfuse)",
     ])
     body(pdf, "A route reads the validated request, calls the right service(s), wraps the result, and "
               "handles errors via HTTPException. The intelligence lives in the services.")
@@ -461,13 +473,18 @@ def build():
               "chunks; all chunks go to Deepgram at once (asyncio.gather); results merge with each "
               "chunk's timestamps shifted by its offset. Same dict shape as captions — and, unlike "
               "captions, it includes real per-WORD timestamps.")
-    body(pdf, "Model: nova-3 with language=multi, which labels every word with its language; the "
-              "video's language is the one most words are in (Hinglish → hi). The older nova-2 "
+    body(pdf, "Model: nova-3 with language=multi, which labels every word with its language; for "
+              "each chunk, the language is the one most words are in (Hinglish → hi). For a long "
+              "video (several 5-minute chunks) the video's label is the LAST chunk whose language "
+              "isn't English, so a mostly-English talk with one Hindi chunk at the end is labelled "
+              "Hindi. The older nova-2 "
               "guessed the language for the whole file and got it badly wrong: on 2-minute clips a "
               "Tamil film came back as 13 'Indonesian' junk words (nova-3: 149 Tamil words) and a "
               "Hindi show came back in English (nova-3: 378 Hindi/Hinglish words); English was the "
               "same. A temporary Deepgram error on one chunk (a real run got 408 on 1 of 4) used "
-              "to fail the whole video, so each chunk retries 408/429/5xx twice (2 s, 5 s). "
+              "to fail the whole video, so each chunk retries twice (after 2 s, then 5 s) on HTTP "
+              "408, 429, 500, 502, 503 or 504 or a network error; other errors (such as 402 'out "
+              "of credit') fail at once. "
               "Cost estimate: about $0.0052 per audio minute for nova-3 multi, $0.0043 for nova-2.")
     h2(pdf, "6.3  youtube_service.py")
     body(pdf, "Metadata + audio download + low-res video download + playlist expansion via yt-dlp. "
@@ -477,7 +494,10 @@ def build():
               "fetch only the chunk around each screenshot instead of the whole file. If there is no "
               "such stream (or the lookup fails) it returns None and the caller downloads the video.")
     code(pdf, "clean_url = f'https://www.youtube.com/watch?v={video_id}'\n"
-              "ydl_opts = { ..., 'noplaylist': True, 'js_runtimes': {'node': {}} }")
+              "ydl_opts = { ..., 'noplaylist': True,\n"
+              "  'extractor_args': {'youtube': {'player_client': ['android_music', 'mediaconnect']}} }\n"
+              "for runtime in ('deno', 'node', 'bun'):   # first one installed wins\n"
+              "    ydl_opts['js_runtimes'] = {runtime: {}}")
     body(pdf, "Playlists: extract_playlist_info lists every entry without downloading. Private, "
               "deleted or unavailable videos come back with NO title and NO duration (or a "
               "'[Private video]' placeholder), so they are skipped and counted — the response "
@@ -491,10 +511,13 @@ def build():
               "service auto-detects deno / node / bun and enables the first one found. Cookies and "
               "a proxy (YTDLP_COOKIES_B64 / YTDLP_PROXY) apply to playlists too.")
     h2(pdf, "6.4  vision_service.py (Gemini)")
-    body(pdf, "Model: gemini-flash-latest by default (Google's current Gemini Flash), set by "
-              "GEMINI_VISION_MODEL. Backup: if its free daily limit runs out, switch to "
-              "gemini-flash-lite-latest, which has its own separate quota and is cheaper; with no "
-              "key or no quota at all, the app keeps working audio-only.")
+    body(pdf, "Model: set by GEMINI_VISION_MODEL. The code's default is gemini-flash-latest "
+              "(Google's current Gemini Flash); this project's .env uses gemini-flash-lite-latest "
+              "(Flash-Lite: cheaper, with its own separate free quota). There is NO automatic switch "
+              "between them: when the quota runs out, the call fails, the app keeps working "
+              "AUDIO-ONLY and says why. To get a fresh quota you change GEMINI_VISION_MODEL in .env "
+              "by hand and restart the backend. The video is sent at LOW media resolution, which "
+              "cuts the tokens a whole video costs; it is enough to read slides and on-screen text.")
     body(pdf, "Sends the video URL to Gemini, gets JSON moments {timestamp, end, frame, label, "
               "description}. 'frame' is the second inside the moment where the description is most "
               "clearly visible; the study-notes screenshot is taken there, and it is ignored if it "
@@ -523,7 +546,15 @@ def build():
               "bold, so it searches from the end and only accepts a tail that is nothing but numbers. "
               "If nothing is left once the marker is removed (the model sometimes writes ONLY "
               "'SOURCES: none' for an off-topic question), the answer becomes 'The video doesn't "
-              "mention this, so I can't answer it from the video.' instead of a blank or the marker.")
+              "mention this, so I can't answer it from the video.' instead of a blank or the marker. "
+              "If it cited lines but wrote no text, the answer becomes 'Here is the part of the "
+              "video that covers this; see the sources below.' Each source's text is cut to 220 "
+              "characters.")
+    body(pdf, "SMALL SAFETY LIMITS: the fact-check ignores quotes shorter than 12 characters "
+              "(too ambiguous to delete safely), and the answer check lists at most 5 unsupported "
+              "parts. Token limits per request (max_tokens): summary 2,048, fact-check 4,000, chat "
+              "answer 1,024, answer check 1,500, study notes 3,500. gpt-oss-120b is a reasoning "
+              "model, so its hidden thinking counts against these limits too.")
     body(pdf, "FACT-CHECK: after the summary is written, a second call gets the same context and the "
               "summary, and returns JSON listing the EXACT QUOTES of statements the context does not "
               "support. The model never rewrites the summary — plain code deletes those quotes (a "
@@ -616,7 +647,8 @@ def build():
               "given, every step inside one action, the scores, and charts over time.")
     bullets(pdf, [
         "One TRACE per user action: load-video, summary, chat, export-notes. It carries the "
-        "browser session id (so one person's questions group together) and the video id.",
+        "browser session id (so one person's questions group together) and the video id. "
+        "export-notes also has a 'screenshots' step showing how the frames were taken.",
         "Steps inside it: video-info, youtube-captions, download-audio, deepgram (one per chunk, "
         "with audio seconds and cost), gemini-visuals (tokens, cost, how many moments), and each "
         "Groq request — summary, fact-check, chat-answer, support-check, study-notes — with its "
@@ -663,7 +695,9 @@ def build():
         "With Langfuse keys, the questions are uploaded once as the dataset "
         "'youtube-chatbot-questions' (by id, so re-running never makes duplicates) and each run "
         "is a Langfuse EXPERIMENT: every answer is a trace with its scores, and runs can be "
-        "compared side by side. --local runs without Langfuse; --limit N asks only N questions.",
+        "compared side by side. --local runs without Langfuse; --limit N asks only N questions; "
+        "--run-name gives the run a name (default: date and time). Every run also saves a JSON "
+        "report in data/evals/ (gitignored).",
         "The first run scored 12 of 15. Reading the misses found two GRADER bugs and one real "
         "app bug. The model writes '5 %' and '2 percent' with a narrow no-break space (U+202F), "
         "so the grader now treats odd spaces as normal ones. The real bug: for an off-topic "
@@ -700,6 +734,8 @@ def build():
               "yet (no spoilers). Elements are cached once instead of looked up by id on every tick, "
               "and the transcript JSON is escaped before going into the inline <script>, so a "
               "caption containing '</script>' can't break the page.")
+    body(pdf, "Clicking any line of the live transcript jumps the video to that line's time and "
+              "plays from there.")
     h2(pdf, "Visual Timeline, summary, chat, export")
     bullets(pdf, [
         "Visual Timeline: separate searchable panel, auto-expanded for visuals-only videos. If "
@@ -724,14 +760,17 @@ def build():
         "Summary in two steps: the summary is shown as soon as it is written, with "
         "'Fact-checking the summary…' under it; then the same fragment calls /api/fact_check "
         "and the result replaces that line — a one-line result such as 'Fact-checked: 17 claims "
-        "checked, 2 unsupported statements removed', and an expander listing what was removed (and "
+        "checked, 2 unsupported statements removed from the summary.' (or '…all supported.' when "
+        "nothing was removed), and an expander listing what was removed (and "
         "anything flagged but kept). A checkbox (on by default) turns the check off. The 'pending' "
         "flag is cleared BEFORE the request, so an interrupted check is never sent twice.",
         "Answer check in two steps, like the summary: the answer appears first with 'Checking this "
         "answer against the transcript lines it used…' under it; then the fragment calls "
         "/api/chat/check and a one-line result replaces it — 'Checked: this answer is backed by "
-        "the transcript lines below' (green tick), 'Partly backed' (yellow), 'Not backed — treat "
-        "with care' (warning) or 'no lines cited' (info) — with an expander listing the parts that aren't backed. The check runs "
+        "the transcript lines below.' (green tick), 'Partly backed: some of this answer isn't in "
+        "the transcript lines below.' (yellow), 'Not backed: the transcript lines below don't say "
+        "this — treat this answer with care.' (warning) or 'This answer cites no transcript lines, "
+        "so there was nothing to check.' (info) — with an expander listing the parts that aren't backed. The check runs "
         "AFTER the input box is drawn, so you can type the next question while it runs. A "
         "checkbox (on by default) turns it off.",
         "Thumbs up / thumbs down (st.feedback) under each answer. Each answer has its own random "
@@ -755,7 +794,12 @@ def build():
         "HTML, so model output can't inject markup. The video title is HTML-escaped too.",
         "If a playlist video fails to load, the error stays visible with a 'Skip → next in "
         "playlist' button, so one bad video never strands the user. A playlist panel also notes "
-        "how many private/deleted videos were skipped when it loaded.",
+        "how many private/deleted videos were skipped when it loaded. A '⏭️ Next → <title>' "
+        "button moves to the next playlist video at any time.",
+        "A 'Clear Chat' button empties the chat history for the current video.",
+        "Waiting limits on the frontend (how long it waits for the backend before giving up): "
+        "chat 60 s, answer check 120 s, summary 120 s, fact-check 300 s (it may wait out Groq's "
+        "per-minute limit), study-notes export 240 s, loading a video 600 s.",
         "Export posts the data to /api/export_notes and offers the PDF via st.download_button. "
         "'Up to pause point' reads the LIVE pause time from the backend, and the file is named "
         "after the video title.",
@@ -807,10 +851,13 @@ def build():
               "from (groq, google, yt_dlp, youtube_transcript_api, or a Deepgram URL) and turns "
               "limits into one sentence that says what happened and when it will work again — "
               "Groq per-minute vs daily limit, request too large, Gemini daily limit, Deepgram out "
-              "of credit or busy, YouTube 'too many requests' / 'not a bot'. Wrong API keys get a "
-              "sentence naming the .env variable. Endpoints return these as HTTP 429 and the UI "
-              "shows them as a yellow warning (with an hourglass icon); unknown errors keep "
-              "their technical red error message.")
+              "of credit or busy, YouTube 'too many requests' / 'not a bot'. USAGE LIMITS (rate "
+              "limits, quotas, out of credit, request too large) come back as HTTP 429 and the UI "
+              "shows them as a yellow warning with an hourglass icon. Other recognised problems "
+              "also get a plain sentence but keep their normal error code, so they show as a red "
+              "error: a wrong or missing Groq or Deepgram key (the sentence names GROQ_API_KEY or "
+              "DEEPGRAM_API_KEY; there is no such sentence for Gemini, which just goes audio-only) "
+              "and Groq being down (5xx). Unknown errors keep their technical message.")
     bullets(pdf, [
         "Loading a video: /api/transcribe returns 'notices' — YouTube blocking captions (so "
         "speech-to-text was used), speech-to-text finding almost no words (under 10 a minute "
@@ -859,7 +906,9 @@ def build():
     h2(pdf, "3) Transcript ∥ vision overlap")
     body(pdf, "Transcribe kicks off Gemini visual analysis and the audio transcript at the same "
               "time (asyncio.gather). The two longest operations run together instead of back-to-back, "
-              "so total time is the slower of the two, not their sum.")
+              "so total time is the slower of the two, not their sum. Gemini is also asked to "
+              "watch at LOW media resolution, which cuts the tokens (and time) a whole video costs "
+              "while still reading slides and on-screen text.")
     h2(pdf, "4) Notes ∥ frame-extraction overlap")
     body(pdf, "Exporting a study pack runs the Groq note-writing and the ffmpeg screenshot grabbing "
               "in parallel, then assembles the PDF once both finish. Screenshots come from the chunked "
@@ -963,7 +1012,8 @@ def build():
     h2(pdf, "One-time setup")
     code(pdf, "python -m venv venv\n"
               "venv\\Scripts\\activate\n"
-              "pip install -r requirements.txt\n"
+              "pip install -r requirements.txt     # includes pytest for the tests\n"
+              "pip install pymupdf                 # optional: 3 extra PDF-text tests\n"
               "# Install ffmpeg; ensure 'ffmpeg' & 'ffprobe' on PATH\n"
               "# Install Node.js (or deno) - yt-dlp needs a JS runtime for downloads\n"
               "# Create backend/.env: DEEPGRAM_API_KEY, GROQ_API_KEY, GEMINI_API_KEY\n"
@@ -1076,8 +1126,10 @@ def build():
        "chat so answers reflect what was SHOWN, not just said.")
     qa(pdf, "What happens when the Gemini free-tier quota runs out?",
        "The quota is about 20 requests/day per model. When it's hit, analyze_video_visuals returns "
-       "an empty list and the app continues audio-only. The vision model is also swappable via an "
-       "env var, so a different model gives a fresh quota.")
+       "an empty list and the app continues audio-only, and the user is told why. The vision model "
+       "is set in .env (GEMINI_VISION_MODEL): the code defaults to gemini-flash-latest, and I run "
+       "gemini-flash-lite-latest, which is cheaper and has its own quota. Switching is a manual "
+       ".env change plus a backend restart, not automatic.")
 
     h2(pdf, "C. Live transcript sync")
     qa(pdf, "The live transcript drifted out of sync with the speech on caption videos. Why, and how "

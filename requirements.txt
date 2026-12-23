@@ -12,3 +12,4 @@ google-genai
 fpdf2
 uharfbuzz
 langfuse>=5.3
+pytest              # only to run the tests

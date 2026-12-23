@@ -118,16 +118,17 @@ python -m uvicorn backend.main:app --host 0.0.0.0 --port 8011
 **Terminal 2 — Start the Frontend (Streamlit)**
 ```bash
 # Windows
-venv\Scripts\streamlit run frontend/app.py --server.port 8501
+venv\Scripts\streamlit run frontend/app.py --server.port 8502
 
 # macOS / Linux
-venv/bin/streamlit run frontend/app.py --server.port 8501
+venv/bin/streamlit run frontend/app.py --server.port 8502
 ```
 
 **Open in browser:**
 ```
-http://localhost:8501
+http://localhost:8502
 ```
+(If 8502 is taken by another app on your machine, pick any free port.)
 
 **Check backend health:**
 ```
@@ -139,6 +140,12 @@ Should return: `{"status":"healthy","deepgram_configured":true,"groq_configured"
 ```
 http://localhost:8011/docs
 ```
+
+**Run the tests:**
+```bash
+python -m pytest -q
+```
+(`pytest` is in `requirements.txt`; three optional PDF-text checks also need `pip install pymupdf`, and are skipped without it.)
 
 > **Note (Windows):** Do not use `--reload` with uvicorn on Windows — it causes a multiprocessing crash on file changes. Restart the backend manually after code changes instead.
 

@@ -2024,7 +2024,7 @@ elif not st.session_state.is_loading:
             Paste a YouTube URL to get started
         </h3>
         <p style="color: #475569; font-size: 0.95rem;">
-            Supports videos in any language • Powered by Deepgram Nova-2 & Groq AI
+            Supports videos in any language • Powered by Deepgram Nova-3, Gemini & Groq AI
         </p>
     </div>
     """, unsafe_allow_html=True)
