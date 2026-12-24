@@ -199,7 +199,8 @@ def build():
     body(pdf, "On top of those four, a trust-and-memory layer:")
     bullets(pdf, [
         "SOURCES: every chat answer lists the transcript moments it came from; clicking a time "
-        "jumps the video there, so you can check the answer yourself.",
+        "jumps the video there, so you can check the answer yourself. The times in the Full "
+        "Transcript and the Visual Timeline jump the video the same way.",
         "FACT-CHECK: a second AI pass removes summary statements the video does not support, and "
         "shows you what it removed.",
         "SAVED COPIES: a video is saved the first time; the same link loads instantly afterwards "
@@ -744,9 +745,12 @@ def build():
         "videos with no speech start with everything shown). It lives in its own fragment that "
         "re-reads the pause point every 5 seconds, so it follows the player without rerunning "
         "the page or touching the video. A small CSS rule keeps the self-refreshing panels at full "
-        "opacity while Streamlit refreshes them (otherwise they flickered faded).",
+        "opacity while Streamlit refreshes them (otherwise they flickered faded). Each moment's "
+        "time is a '▶ 1:30' button that jumps the video there (same mechanism as the chat sources, "
+        "below).",
         "Full Transcript panel: timestamped 30-second paragraphs (tiny caption pieces merged so it "
-        "reads as sentences) in a scroll box, read-only, with a Download .txt button. It follows "
+        "reads as sentences) in a scroll box, read-only, with a Download .txt button. Each "
+        "paragraph's time is a '▶ 0:32' button that jumps the video there. It follows "
         "the same pause-point rule as the timeline. The pure logic lives in frontend/view_helpers.py "
         "so it can be unit-tested without Streamlit.",
         "Summary + chat live in an st.fragment so only that part re-runs. NOTE: a bare st.rerun() "
@@ -756,7 +760,10 @@ def build():
         "question never disappears while the answer is being written.",
         "Under each answer, a small sources box (its own st.iframe) lists '▶ 03:37' buttons. A click "
         "posts a 'yt_seek' message to the sibling frames; the player's script listens for it and "
-        "calls player.seekTo(time). A picture icon marks a source that came from the screen, not speech.",
+        "calls player.seekTo(time). A picture icon marks a source that came from the screen, not speech. "
+        "The Visual Timeline and Full Transcript use the same small frame and buttons "
+        "(view_helpers._clickable_frame); the frame also reports its real height so no empty gap "
+        "is left under it.",
         "Summary in two steps: the summary is shown as soon as it is written, with "
         "'Fact-checking the summary…' under it; then the same fragment calls /api/fact_check "
         "and the result replaces that line — a one-line result such as 'Fact-checked: 17 claims "
@@ -994,7 +1001,7 @@ def build():
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "198 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
+    body(pdf, "199 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome over several runs (19 of 19, "
               "22 of 22 and, latest, 27 of 27 checks passed — including: summary shown while its check "
@@ -1213,6 +1220,15 @@ def build():
        "video iframe sits outside it and isn't touched. Verified headlessly (no pause: nothing "
        "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). The "
        "refresh was later slowed to 5 seconds to stop the panels flickering (see section F).")
+    qa(pdf, "Can you click a time in the Full Transcript or Visual Timeline to jump the video?",
+       "At first no: only the live transcript and the chat sources were clickable; the other two "
+       "panels showed their times as plain text, which a tester noticed. Fix: both panels are now "
+       "drawn in the same small frame as the chat sources, with '▶ M:SS' buttons that post the "
+       "same 'yt_seek' message to the player. The risk was that these panels refresh every 5 "
+       "seconds, so a frame might reload and flicker each time; checked in headless Chrome: after 7 "
+       "seconds the frames were the same, not reloaded, and clicking ▶ 1:30 and ▶ 1:03 sent 90 and "
+       "63 seconds to a stand-in player. Text stays HTML-escaped (tests cover it), and the user "
+       "confirmed the video jumps in the real app.")
     qa(pdf, "Hindi words vanished from the exported PDF. Why, and how did you fix it?",
        "I loaded a Hindi Shark Tank video and exported its notes: the cover's 'Video:' line (the "
        "YouTube title) lost every Hindi word and Hindi in notes came out blank, with no error. Cause: "

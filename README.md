@@ -17,7 +17,7 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 - Skip to the next playlist video any time with the **Next →** button
 - Pause the video → AI summary generated automatically
 - Ask doubts via chatbot — answers are grounded in the transcript and on-screen visuals
-- **🔎 Sources under every answer** — each chat answer lists the transcript moments it came from; click a time (▶ 03:37) to jump the video there
+- **🔎 Sources under every answer** — each chat answer lists the transcript moments it came from; click a time (▶ 03:37) to jump the video there. The times in the Full Transcript Text and the Visual Timeline work the same way
 - **✅ Fact-checked summaries** — a second AI pass looks for statements the video does not support and removes them, and shows you what was removed (can be switched off)
 - **🔍 Checked chat answers** — after each answer appears, a second small AI request checks it against the transcript lines it cites and says under the answer: ✅ backed, 🟡 partly backed, ⚠️ not backed, or ℹ️ no lines cited (can be switched off; one extra Groq request per question)
 - **📈 Langfuse tracing (optional)** — with Langfuse keys set, every AI request shows up in [Langfuse](https://langfuse.com) as a timeline with its prompt, answer, tokens, cost and time, and the answer checks are saved there as quality scores (`answer_supported`, `summary_supported`)
@@ -193,7 +193,7 @@ project/
 **Single video:**
 1. Paste a YouTube URL and click **Transcribe**
 2. The backend runs two things **in parallel**: (a) the transcript — YouTube captions in the video's original language, or Deepgram nova-3 (multi-language, so Tamil, Hindi and mixed Hinglish work) on downloaded audio if there are none; (b) **Gemini visual analysis** of the video → timestamped on-screen moments. The video is cut into fixed windows — 30 s for videos up to 20 minutes, growing to at most 60 s for longer ones — and Gemini describes each window, so the Visual Timeline has steady detail on every run (a 20-minute video gives 40 rows)
-3. The video player and live transcript appear, plus a **📺 Visual Timeline** of what's shown on screen (searchable, auto-expanded for visuals-only videos)
+3. The video player and live transcript appear, plus a **📺 Visual Timeline** of what's shown on screen (searchable, auto-expanded for visuals-only videos). Every ▶ time in the Visual Timeline and the **📄 Full Transcript Text** jumps the video to that moment
 4. Words appear one by one as the video plays
 5. Pause the video → click **Get AI Summary** → a summary that blends what was *said* and *shown* up to that point. If fact-check is on, statements the video does not support are removed and listed under the summary
 6. Ask questions in the chatbot → answers are grounded in both the transcript and the on-screen visuals, with clickable source times underneath. Right after the answer appears, it is checked against the lines it cites (only those lines and their neighbours are sent, so the check is small and fast — under a second in testing) and the result is shown under the answer
