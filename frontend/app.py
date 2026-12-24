@@ -17,7 +17,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # find view_helpers however it's launched
 from view_helpers import (
     clock, moments_up_to, transcript_blocks, transcript_html, transcript_text,
-    timeline_html, chat_label, history_from_saved, saved_ago, sources_html, fact_check_note,
+    timeline_html, chat_label, history_from_saved, feedback_toast, saved_ago, sources_html, fact_check_note,
     support_note, prefer_ipv4,
 )
 
@@ -399,6 +399,37 @@ st.markdown("""
         font-size: 10px; padding: 2px 5px; border-radius: 4px;
     }
     .pl-badge-playing { background: rgba(99,102,241,0.85) !important; }
+    .st-key-pl_panel {
+        background: rgba(255,255,255,0.04);
+        border: 1px solid rgba(255,255,255,0.08);
+        border-radius: 16px;
+        padding: 1.2rem 1.5rem;
+        margin-bottom: 1.5rem;
+        gap: 0 !important;
+    }
+    .st-key-pl_queue {
+        flex-wrap: nowrap !important;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 4px 2px 10px;
+    }
+    .st-key-pl_queue::-webkit-scrollbar { height: 4px; }
+    .st-key-pl_queue::-webkit-scrollbar-thumb { background: rgba(99,102,241,0.3); border-radius: 2px; }
+    [class*="st-key-pl_card_"] { position: relative; flex-shrink: 0; }
+    [class*="st-key-pl_card_"] .pl-card { width: 100%; transition: border-color .15s, transform .15s, opacity .15s; }
+    /* The card's button: invisible, laid over the whole card, so the card is the button */
+    [class*="st-key-pl_go_"] { position: absolute !important; inset: 0; z-index: 2; margin: 0 !important; }
+    [class*="st-key-pl_go_"] .stButton,
+    [class*="st-key-pl_go_"] .stButton > div,
+    [class*="st-key-pl_go_"] button {
+        width: 100% !important; height: 100% !important; min-height: 0 !important;
+    }
+    [class*="st-key-pl_go_"] button {
+        opacity: 0 !important; cursor: pointer !important; padding: 0 !important;
+    }
+    [class*="st-key-pl_card_"]:has([class*="st-key-pl_go_"]:hover) .pl-card {
+        border-color: rgba(99,102,241,0.7); transform: translateY(-2px); opacity: 1;
+    }
 
     /* The Visual Timeline / Full Transcript panels quietly refresh themselves to
        follow the pause point. Streamlit dims anything that is mid-refresh, which
@@ -1428,46 +1459,60 @@ if _url_to_transcribe:
 
 
 # ---------- Playlist Queue Panel ----------
+def go_to_playlist_video(i: int) -> None:
+    """Open video number i of the playlist (Next, Skip, or a click on its card)."""
+    st.session_state.playlist_index = i
+    st.session_state.pending_next = True          # the next run loads it
+    st.session_state.load_error = None
+    st.session_state.transcript_data = None
+    st.session_state.visual_segments = []
+    st.session_state.pause_time = None
+    st.session_state.summary = None
+    st.session_state.check_pending = False
+    st.session_state.chat_history = []
+    st.session_state.chatbot_active = False
+
+
 if st.session_state.is_playlist and st.session_state.playlist_videos:
     videos = st.session_state.playlist_videos
     idx = st.session_state.playlist_index
     total = len(videos)
 
-    cards_html = ""
-    for i, v in enumerate(videos):
-        if i < idx:
-            status_class = "pl-card pl-done"
-            badge = '<span class="pl-badge">✓</span>'
-        elif i == idx:
-            status_class = "pl-card pl-current"
-            badge = '<span class="pl-badge pl-badge-playing">▶ Now</span>'
-        else:
-            status_class = "pl-card"
-            badge = f'<span class="pl-badge">{i + 1}</span>'
-
-        dur_str = format_duration(v["duration"]) if v.get("duration") else "--:--"
-        title_safe = v["title"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        thumb = v.get("thumbnail") or f"https://i.ytimg.com/vi/{v['id']}/mqdefault.jpg"
-
-        cards_html += f"""
-        <div class="{status_class}">
-            {badge}
-            <img src="{thumb}" alt="" loading="lazy">
-            <div class="pl-card-body">
-                <div class="pl-card-title">{title_safe}</div>
-                <div class="pl-card-dur">{dur_str}</div>
-            </div>
-        </div>"""
-
-    st.markdown(f"""
-    <div class="video-info-card">
+    # Each card is its own small block with an invisible button laid over it (see the
+    # .st-key-pl_card CSS), so clicking anywhere on a card opens that video.
+    with st.container(key="pl_panel"):
+        st.markdown(f"""
         <div class="playlist-header">
-            <h3>📋 {st.session_state.playlist_title.replace('<','&lt;').replace('>','&gt;')}</h3>
+            <h3>📋 {html_escape(st.session_state.playlist_title or "")}</h3>
             <span class="pl-count">Video {idx + 1} / {total}</span>
-        </div>
-        <div class="playlist-queue">{cards_html}</div>
-    </div>
-    """, unsafe_allow_html=True)
+        </div>""", unsafe_allow_html=True)
+        with st.container(key="pl_queue", horizontal=True, gap="small"):
+            for i, v in enumerate(videos):
+                if i < idx:
+                    status_class = "pl-card pl-done"
+                    badge = '<span class="pl-badge">✓</span>'
+                elif i == idx:
+                    status_class = "pl-card pl-current"
+                    badge = '<span class="pl-badge pl-badge-playing">▶ Now</span>'
+                else:
+                    status_class = "pl-card"
+                    badge = f'<span class="pl-badge">{i + 1}</span>'
+
+                dur_str = format_duration(v["duration"]) if v.get("duration") else "--:--"
+                thumb = v.get("thumbnail") or f"https://i.ytimg.com/vi/{v['id']}/mqdefault.jpg"
+                with st.container(key=f"pl_card_{i}", width=155, gap=None):
+                    st.markdown(f"""
+                    <div class="{status_class}">
+                        {badge}
+                        <img src="{html_escape(thumb)}" alt="" loading="lazy">
+                        <div class="pl-card-body">
+                            <div class="pl-card-title">{html_escape(v["title"])}</div>
+                            <div class="pl-card-dur">{dur_str}</div>
+                        </div>
+                    </div>""", unsafe_allow_html=True)
+                    if i != idx and not st.session_state.is_loading:
+                        st.button(f"Play {v['title']}", key=f"pl_go_{i}",
+                                  on_click=go_to_playlist_video, args=(i,))
     _skipped_n = st.session_state.get("playlist_skipped", 0)
     if _skipped_n:
         st.caption(f"ℹ️ {_skipped_n} private, deleted or unavailable "
@@ -1485,12 +1530,8 @@ if st.session_state.load_error:
     if st.session_state.is_playlist and _fail_idx < len(st.session_state.playlist_videos):
         _, _skip_col, _ = st.columns([1, 2, 1])
         with _skip_col:
-            if st.button("⏭️ Skip this video → next in playlist",
-                         use_container_width=True, key="skip_failed_btn"):
-                st.session_state.playlist_index = _fail_idx
-                st.session_state.pending_next = True
-                st.session_state.load_error = None
-                st.rerun()
+            st.button("⏭️ Skip this video → next in playlist", use_container_width=True,
+                      key="skip_failed_btn", on_click=go_to_playlist_video, args=(_fail_idx,))
 
 
 # ---------- Display Video + Transcript ----------
@@ -1545,17 +1586,8 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 _next_title = _pl_videos[_next_idx]["title"]
                 if len(_next_title) > 38:
                     _next_title = _next_title[:38] + "…"
-                if st.button(f"⏭️ Next → {_next_title}", use_container_width=True, key="next_video_btn"):
-                    st.session_state.playlist_index = _next_idx
-                    st.session_state.pending_next = True
-                    st.session_state.transcript_data = None
-                    st.session_state.visual_segments = []
-                    st.session_state.pause_time = None
-                    st.session_state.summary = None
-                    st.session_state.check_pending = False
-                    st.session_state.chat_history = []
-                    st.session_state.chatbot_active = False
-                    st.rerun()
+                st.button(f"⏭️ Next → {_next_title}", use_container_width=True, key="next_video_btn",
+                          on_click=go_to_playlist_video, args=(_next_idx,))
             else:
                 st.success("✅ Playlist complete — all videos watched!")
 
@@ -1815,15 +1847,20 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
 
 
     def _send_feedback(msg: dict) -> None:
-        """Send a 👍/👎 (or its removal) for one answer. Best-effort: a failed send is ignored."""
+        """Send a 👍/👎 (or its removal) for one answer, and say whether it was saved."""
         value = st.session_state.get(f"fb_{msg['mid']}")      # 1 = 👍, 0 = 👎, None = taken back
         try:
-            requests.post(f"{BACKEND_URL}/api/chat/feedback",
-                          json={"value": value, "event_id": msg.get("event_id"),
-                                "trace_id": msg.get("trace_id")}, timeout=10)
-            msg["feedback"] = value
+            r = requests.post(f"{BACKEND_URL}/api/chat/feedback",
+                              json={"value": value, "event_id": msg.get("event_id"),
+                                    "trace_id": msg.get("trace_id")}, timeout=10)
+            ok = r.ok
         except Exception:  # noqa: BLE001
-            pass
+            ok = False
+        if ok:
+            msg["feedback"] = value
+        # A short pop-up, so it's clear the click did something (the thumbs look
+        # much the same selected and hovered).
+        st.toast(feedback_toast(value, ok), duration="short")
 
     # --- Summary + Chat in a fragment so video player never rerenders ---
     @st.fragment

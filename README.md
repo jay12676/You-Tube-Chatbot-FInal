@@ -14,14 +14,14 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 - Supports any language — fetches YouTube captions in the **video's original spoken language**, falls back to Deepgram
 - The language badge follows the **script the words are written in** — if YouTube or Deepgram labels a Tamil video "ko" (Korean), it shows TA. Scripts shared by several languages (Latin, Devanagari, Arabic, Cyrillic, Chinese characters) are never relabelled
 - Paste a **playlist URL** to load all videos — plays sequentially with a scrollable queue
-- Skip to the next playlist video any time with the **Next →** button
+- Skip to the next playlist video any time with the **Next →** button, or **click any card** in the queue to jump straight to that video (forwards or back)
 - Pause the video → AI summary generated automatically
 - Ask doubts via chatbot — answers are grounded in the transcript and on-screen visuals
 - **🔎 Sources under every answer** — each chat answer lists the transcript moments it came from; click a time (▶ 03:37) to jump the video there. The times in the Full Transcript Text and the Visual Timeline work the same way
 - **✅ Fact-checked summaries** — a second AI pass looks for statements the video does not support and removes them, and shows you what was removed (can be switched off)
 - **🔍 Checked chat answers** — after each answer appears, a second small AI request checks it against the transcript lines it cites and says under the answer: ✅ backed, 🟡 partly backed, ⚠️ not backed, or ℹ️ no lines cited (can be switched off; one extra Groq request per question)
 - **📈 Langfuse tracing (optional)** — with Langfuse keys set, every AI request shows up in [Langfuse](https://langfuse.com) as a timeline with its prompt, answer, tokens, cost and time, and the answer checks are saved there as quality scores (`answer_supported`, `summary_supported`)
-- **👍 / 👎 under every answer** — viewers rate answers; the vote is saved on the audit row and, with Langfuse on, as a `user_feedback` score on the answer's trace (clicking again takes the vote back)
+- **👍 / 👎 under every answer** — viewers rate answers; the vote is saved on the audit row and, with Langfuse on, as a `user_feedback` score on the answer's trace (clicking again takes the vote back); a short pop-up confirms each click ("Thanks, your vote is saved." / "Vote removed.")
 - **🧪 Chatbot test set with a score** — 15 fixed questions about 3 saved videos, each with a known answer (including questions the video does *not* answer, where the right reply is "the video doesn't say"). `python -m evals.chat_eval` asks them all, grades every answer and prints the score; with Langfuse on, each run is saved as a Langfuse **experiment** so runs can be compared side by side
 - **⚡ Saved transcripts** — a video is saved the first time it is transcribed; pasting the same link again loads it instantly and uses no AI quota (🔄 Re-transcribe forces a fresh copy)
 - **📜 Audit trail page** — every question, summary and video load is logged: totals, answer speed, estimated AI cost, charts per day, search, filters, CSV download, and a list of saved videos you can delete
@@ -110,11 +110,12 @@ You need **two terminals** open at the same time.
 **Terminal 1 — Start the Backend (FastAPI)**
 ```bash
 # Windows
-python -m uvicorn backend.main:app --host 0.0.0.0 --port 8011
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8011
 
 # macOS / Linux
-python -m uvicorn backend.main:app --host 0.0.0.0 --port 8011
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8011
 ```
+`--host 127.0.0.1` means only this computer can reach the backend. That matters because its delete endpoints have no login. Use `--host 0.0.0.0` only if another device on your network really needs to reach it.
 
 **Terminal 2 — Start the Frontend (Streamlit)**
 ```bash
@@ -210,7 +211,7 @@ project/
 
 **Langfuse (optional):** add `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` to `backend/.env` (free Hobby plan at [cloud.langfuse.com](https://cloud.langfuse.com): create a project and copy its keys) and restart the backend. Each user action becomes one trace — `load-video`, `summary`, `chat`, `export-notes` — grouped by browser session and tagged with the video. Inside it are the steps: `video-info`, `youtube-captions`, `download-audio`, `deepgram` (one per chunk), `gemini-visuals`, and each Groq request (`summary`, `fact-check`, `chat-answer`, `support-check`, `study-notes`) with its prompt, answer, tokens and estimated cost. The answer check and the summary fact-check run in a second request after the answer or summary is on screen, but still appear **inside** their trace (`chat` → `chat-answer` + `support-check`, `summary` → `fact-check`), so each question or summary is one row in Langfuse; they are also saved as scores, so Langfuse can chart answer quality over time. The audit page shows each event's trace id. Without the keys the app works exactly the same; if Langfuse is unreachable, requests are not slowed or broken (data is sent in the background); tests never send to Langfuse. Note that traces contain the questions and transcripts.
 
-**Viewer feedback:** under each answer there is a 👍 / 👎. A click calls `/api/chat/feedback`, which writes `feedback: up/down` on the question's audit row (the audit page has a **Feedback** column and it is in the CSV) and, with Langfuse on, saves a `user_feedback` score (1 = 👍, 0 = 👎) on the answer's trace. Changing the vote replaces the score; clicking the same thumb again removes it.
+**Viewer feedback:** under each answer there is a 👍 / 👎. A click calls `/api/chat/feedback`, which writes `feedback: up/down` on the question's audit row (the audit page has a **Feedback** column and it is in the CSV) and, with Langfuse on, saves a `user_feedback` score (1 = 👍, 0 = 👎) on the answer's trace. Changing the vote replaces the score; clicking the same thumb again removes it. A short pop-up in the top-right corner says what happened: *"👍 Thanks, your vote is saved."*, *"↩️ Vote removed."*, or *"⚠️ Couldn't save your vote…"* if the backend could not be reached. This matters because the thumbs look almost the same when selected and when hovered.
 
 **Chatbot test set:** `evals/chat_questions.json` holds 15 questions about three videos (a Shark Tank pitch for Pizza Galleria, one for The House Party, and a Tamil Short), each with the words a right answer must contain — e.g. the launch year, the amount asked for and the stake — plus three questions the videos never answer (the right reply is to say so, citing no lines). The videos must be saved once (load each in the app); then run:
 
@@ -230,6 +231,7 @@ Each question gets the real chatbot answer and the answer check, then two scores
 3. A scrollable queue panel shows all videos (done / now playing / upcoming)
 4. The first video is transcribed and loaded automatically
 5. Click **Next →** at any time to skip to the next video in the playlist
+6. Or click **any card** in the queue to open that video directly. Earlier cards fade as watched, the card lights up when you hover over it, and the "Now" card isn't clickable. Each video keeps its own chats in the sidebar.
 
 ---
 

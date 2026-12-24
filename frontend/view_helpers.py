@@ -170,6 +170,19 @@ def sources_html(sources: list[dict]) -> str:
     )
 
 
+# ── answer feedback ──────────────────────────────────────────────────────────
+
+def feedback_toast(value, ok: bool) -> str:
+    """The pop-up shown after a 👍/👎 click. value: 1 = 👍, 0 = 👎, None = vote taken back."""
+    if not ok:
+        return "⚠️ Couldn't save your vote. Check that the backend is running, then try again."
+    if value is None:
+        return "↩️ Vote removed."
+    if value == 1:
+        return "👍 Thanks, your vote is saved."
+    return "👎 Thanks, your vote is saved. It helps find weak answers."
+
+
 # ── saved chats ──────────────────────────────────────────────────────────────
 
 def chat_label(chat: dict) -> str:

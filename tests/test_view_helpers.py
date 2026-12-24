@@ -109,3 +109,14 @@ def test_prefer_ipv4_only_rewrites_localhost():
     assert prefer_ipv4("http://127.0.0.1:8011") == "http://127.0.0.1:8011"
     assert prefer_ipv4("https://my-backend.example.com") == "https://my-backend.example.com"
     assert prefer_ipv4("http://localhost.example.com:8011") == "http://localhost.example.com:8011"
+
+
+def test_feedback_toast_says_what_happened():
+    from view_helpers import feedback_toast
+    assert "saved" in feedback_toast(1, True) and "👍" in feedback_toast(1, True)
+    assert "saved" in feedback_toast(0, True) and "👎" in feedback_toast(0, True)
+    assert feedback_toast(None, True) == "↩️ Vote removed."
+    # a failed send must not claim the vote was saved
+    for value in (1, 0, None):
+        msg = feedback_toast(value, False)
+        assert "Couldn't save" in msg and "saved." not in msg.replace("Couldn't save", "")

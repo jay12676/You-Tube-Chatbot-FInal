@@ -792,7 +792,9 @@ def build():
         "checkbox (on by default) turns it off.",
         "Thumbs up / thumbs down (st.feedback) under each answer. Each answer has its own random "
         "id, so the buttons keep their state when the chat re-runs; a click posts to "
-        "/api/chat/feedback with the answer's audit id and trace id.",
+        "/api/chat/feedback with the answer's audit id and trace id. A short pop-up (st.toast) "
+        "then says 'Thanks, your vote is saved.', 'Vote removed.' or, if the backend could not be "
+        "reached, 'Couldn't save your vote', because the thumbs look almost the same selected and hovered.",
         "Chat follows the LATEST pause: each question reads the live pause point from the "
         "backend (falling back to the summary's), so after watching on and pausing again you can "
         "ask about the new part without pressing 'Get AI Summary'. Each answer shows "
@@ -812,7 +814,10 @@ def build():
         "If a playlist video fails to load, the error stays visible with a 'Skip → next in "
         "playlist' button, so one bad video never strands the user. A playlist panel also notes "
         "how many private/deleted videos were skipped when it loaded. A '⏭️ Next → <title>' "
-        "button moves to the next playlist video at any time.",
+        "button moves to the next playlist video at any time. Every card in the queue is clickable "
+        "too: each card is a small Streamlit block with an invisible button laid over it (CSS), so "
+        "a click anywhere on the card opens that video, forwards or back. Next, Skip and the cards "
+        "all call one helper, go_to_playlist_video(i).",
         "SAVED CHATS: every question is saved with a chat_id. When a video loads, its most recent "
         "chat opens again (questions, answers, sources, answer checks and the viewer's thumbs up/down), "
         "and the chatbot is sent those earlier messages, so the conversation simply continues — "
@@ -999,7 +1004,8 @@ def build():
         "test_robustness_fixes.py — per-session pause store, moment thinning (1:1 screenshots), "
         "Gemini 503 retry (and no retry on quota), JS-runtime detection, Deepgram temp cleanup.",
         "test_view_helpers.py — spoiler limits for the timeline and transcript, paragraph merging, "
-        "HTML escaping, timestamped .txt output, the sources box, fact-check notes, 'saved X ago', "
+        "HTML escaping, timestamped .txt output, the sources box, fact-check notes, the thumbs "
+        "pop-up text (a failed save never says 'saved'), 'saved X ago', "
         "and the localhost→127.0.0.1 rewrite.",
         "test_storage.py — save/load, expiry, upsert, search escaping, stats, purge, per-service "
         "usage totals, Flash-Lite pricing, request counts, and upgrading an old database "
@@ -1036,7 +1042,7 @@ def build():
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "210 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
+    body(pdf, "211 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome over several runs (19 of 19, "
               "22 of 22 and, latest, 27 of 27 checks passed — including: summary shown while its check "
@@ -1065,15 +1071,15 @@ def build():
               "pip install -U \"yt-dlp[default]\"")
     h2(pdf, "Run it (two terminals)")
     code(pdf, "# Terminal 1 (backend)\n"
-              "python -m uvicorn backend.main:app --host 0.0.0.0 --port 8011\n"
+              "python -m uvicorn backend.main:app --host 127.0.0.1 --port 8011\n"
               "\n"
               "# Terminal 2 (frontend)\n"
               "venv\\Scripts\\streamlit run frontend/app.py --server.port 8502")
     body(pdf, "Open  http://localhost:8502  (8501 may already belong to another app on your "
               "machine; if the page isn't this project, use a free port.)")
-    body(pdf, "Note: --host 0.0.0.0 lets other devices on the same Wi-Fi reach the backend, and "
-              "its DELETE endpoints have no login. For use on this computer only, "
-              "--host 127.0.0.1 is the safer choice; the app works the same.")
+    body(pdf, "Note: --host 127.0.0.1 means only this computer can reach the backend. That "
+              "matters because its DELETE endpoints have no login. Use --host 0.0.0.0 only if "
+              "another device on your network really needs to reach it.")
     h2(pdf, "Useful checks")
     code(pdf, "http://localhost:8011/api/health     # backend health\n"
               "http://localhost:8011/docs           # interactive API docs\n"
