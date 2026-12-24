@@ -1936,7 +1936,17 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                                         on_change=_send_feedback, args=(msg,))
 
             # Input — only this fragment reruns on submit, video is untouched
-            user_question = st.chat_input("Type your question here...")
+            # With no pause point known yet (a new chat, no summary, video not paused) a
+            # question can't be answered, so say so up front. Worded as an instruction, not
+            # a status: this part doesn't re-draw when the video is paused, and asking always
+            # reads the latest pause anyway.
+            _known_pause = (st.session_state.pause_time
+                            or any(m.get("pause") for m in st.session_state.chat_history)
+                            or backend_get_pause())
+            user_question = st.chat_input(
+                "Type your question here..." if _known_pause
+                else "⏸️ Pause the video where you are, then ask your question…",
+                key="chat_question")   # fixed key: the text changing must not lose a question
 
             # Answer from the video up to where the viewer LAST paused — they may have
             # watched on since the summary was made. Falls back to the summary's pause

@@ -821,7 +821,10 @@ def build():
         "'Clear Chat'; nothing is deleted). Questions saved before chats had ids are grouped by "
         "the browser session they were asked in. In a reopened chat with no pause, a question "
         "uses the pause point of the chat's last answer; with no pause at all it asks the viewer "
-        "to pause first. The chatbot may answer questions about the conversation itself ('what "
+        "to pause first, and the question box already says 'Pause the video where you are, then "
+        "ask your question...' (worded as an instruction, because the chat area doesn't re-draw "
+        "the moment the video is paused). The box has a fixed key, so a question typed while that "
+        "text shows is not lost when it changes back (checked in headless Chrome). The chatbot may answer questions about the conversation itself ('what "
         "did I ask first?') from the earlier messages; facts about the video still come only from "
         "the transcript.",
         "Waiting limits on the frontend (how long it waits for the backend before giving up): "
