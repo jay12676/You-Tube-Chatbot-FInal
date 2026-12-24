@@ -206,7 +206,7 @@ def build():
         "SAVED COPIES: a video is saved the first time; the same link loads instantly afterwards "
         "with no AI quota spent.",
         "SAVED CHATS: come back to a video later and its last chat continues where you left it; "
-        "a Past chats list opens older chats and New chat starts fresh.",
+        "the left sidebar lists the video's chats, like ChatGPT, and New chat starts fresh.",
         "AUDIT TRAIL: a page that logs every question, summary and video load — with answer "
         "speed, what each AI service used (Groq and Gemini tokens, Deepgram audio minutes) and "
         "an estimated cost.",
@@ -811,8 +811,13 @@ def build():
         "SAVED CHATS: every question is saved with a chat_id. When a video loads, its most recent "
         "chat opens again (questions, answers, sources, answer checks and the viewer's thumbs up/down), "
         "and the chatbot is sent those earlier messages, so the conversation simply continues — "
-        "even the next day, without making a summary first. A 'Past chats about this video' "
-        "list opens any earlier chat, and a 'New chat' button starts an empty one (it replaced "
+        "even the next day, without making a summary first. The LEFT SIDEBAR lists the chats for "
+        "the loaded video (first question + when it started; the open one highlighted), like "
+        "ChatGPT; one click opens any of them. It is drawn by the page, not the chat fragment "
+        "(a fragment may not write to the sidebar), so a click re-runs the page once; the "
+        "player's frame is unchanged, so the video is not reloaded (checked in headless Chrome). "
+        "The first answer of a new chat also re-runs the page once so the chat appears in the "
+        "list. A 'New chat' button at the top starts an empty one (it replaced "
         "'Clear Chat'; nothing is deleted). Questions saved before chats had ids are grouped by "
         "the browser session they were asked in. In a reopened chat with no pause, a question "
         "uses the pause point of the chat's last answer; with no pause at all it asks the viewer "
@@ -1015,7 +1020,7 @@ def build():
         "replaced, taken back, bad values refused, working without Langfuse.",
         "test_saved_chats.py — questions grouped into chats (newest first, per video), a reopened "
         "chat keeps its answers, sources, check and vote, continuing sends the earlier messages, "
-        "old rows grouped by browser session, and the Past chats label.",
+        "old rows grouped by browser session, and the sidebar label (first question, start time).",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
@@ -1242,7 +1247,7 @@ def build():
        "At first no: the chat lived only in the browser session, so a refresh or a new day "
        "started empty, although every question was already in the audit table. Now each question "
        "is saved with a chat_id; loading a video reopens its latest chat and sends the earlier "
-       "messages to the model, a 'Past chats' list opens older ones and 'New chat' starts fresh. "
+       "messages to the model; the chats are listed in the left sidebar like ChatGPT (first put in a dropdown above the chat, which a tester found confusing) and 'New chat' starts fresh. "
        "Old rows without a chat_id are grouped by browser session, so earlier conversations "
        "appear too. Tested with 5 new tests and in the real app in headless Chrome: the latest "
        "chat continued on load, an older chat opened with its saved votes, and asked 'which "

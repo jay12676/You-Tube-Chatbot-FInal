@@ -29,7 +29,7 @@ st.set_page_config(
     page_title="YouTube Smart Chatbot",
     page_icon="🎬",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",   # the sidebar holds this video's chats
 )
 
 # 127.0.0.1, not "localhost": on Windows "localhost" tries IPv6 first and every request
@@ -119,6 +119,27 @@ st.markdown("""
         transform: translateY(-2px) !important;
         box-shadow: 0 6px 25px rgba(99,102,241,0.45) !important;
     }
+
+    /* Sidebar chat list (like ChatGPT): plain rows, the open chat highlighted */
+    .st-key-chat_new .stButton > button {
+        padding: 0.5rem 1rem !important; font-size: 0.9rem !important;
+    }
+    .st-key-chat_new .stButton > button:disabled {
+        opacity: 0.45 !important; transform: none !important; cursor: default !important;
+    }
+    .st-key-chat_list .stButton > button {
+        background: transparent !important; box-shadow: none !important; transform: none !important;
+        border-radius: 8px !important; padding: 0.4rem 0.7rem !important;
+        color: #cbd5e1 !important; font-size: 0.85rem !important; font-weight: 500 !important;
+        justify-content: flex-start !important; text-align: left !important;
+    }
+    .st-key-chat_list .stButton > button div,
+    .st-key-chat_list .stButton > button p { justify-content: flex-start !important; text-align: left !important; }
+    .st-key-chat_list .stButton > button:hover { background: rgba(255,255,255,0.06) !important; }
+    .st-key-chat_list .stButton > button[kind="primary"] {
+        background: rgba(99,102,241,0.22) !important; color: #f1f5f9 !important;
+    }
+    .st-key-chat_list [data-testid="stVerticalBlock"] { gap: 0.15rem !important; }
 
     /* Video info card */
     .video-info-card {
@@ -1877,32 +1898,13 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 or st.session_state.chat_history:
             st.markdown("#### 💬 Ask Doubts About This Video")
 
-            # Past chats + New chat. The current chat is listed even before it is saved.
-            _by_id = {c["chat_id"]: c for c in _chats}
-            _ids = list(_by_id)
-            if st.session_state.chat_id not in _by_id:
-                _ids.insert(0, st.session_state.chat_id)
-            _pick_key = f"chat_pick_{_vid}"
-            st.session_state[_pick_key] = st.session_state.chat_id
-
-            def _switch_chat():
-                _cid = st.session_state.get(_pick_key)
-                if _cid in _by_id and _cid != st.session_state.chat_id:
-                    open_chat(_vid, _by_id[_cid])
-
-            _c1, _c2 = st.columns([4, 1], vertical_alignment="bottom")
-            with _c1:
-                st.selectbox(
-                    "🗂️ Past chats about this video", _ids, key=_pick_key, on_change=_switch_chat,
-                    format_func=lambda cid: chat_label(_by_id[cid]) if cid in _by_id else "🆕 New chat",
-                )
-            with _c2:
-                st.button("🆕 New chat", key="new_chat_btn", use_container_width=True,
-                          on_click=start_new_chat, disabled=not st.session_state.chat_history)
+            # The chats themselves (New chat + earlier chats) are in the left sidebar.
             if st.session_state.chat_history and st.session_state.chat_resumed_at:
                 st.caption(f"↩️ Continuing your earlier chat (last used "
                            f"{saved_ago(st.session_state.chat_resumed_at)}). The chatbot remembers "
-                           "these questions; click 🆕 New chat to start fresh.")
+                           "these questions. Your other chats and 🆕 New chat are in the left sidebar.")
+            elif _chats:
+                st.caption("💬 Your earlier chats about this video are in the left sidebar.")
 
             # Messages live in their own container, created BEFORE the input box, so
             # a new question can be drawn straight away (in the right place, above
@@ -2003,7 +2005,11 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 )
                 # Rerun only this fragment — video player is untouched.
                 # (A bare st.rerun() defaults to scope="app" and would re-run the
-                # whole page on every chat message.)
+                # whole page on every chat message.) The one exception: the first
+                # answer of a new chat re-runs the page once, so the chat appears in
+                # the sidebar list (the player's frame is unchanged, so it isn't reloaded).
+                if _ok and len(st.session_state.chat_history) == 2:
+                    st.rerun()
                 rerun_fragment()
 
             st.checkbox(
@@ -2040,6 +2046,27 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                     _pending["support"] = {"status": "skipped",
                                            "reason": f"could not reach the backend ({type(_e).__name__})"}
                 rerun_fragment()
+
+    # --- Chats for this video, in the sidebar (like ChatGPT) ---
+    # Drawn by the page itself, not the chat fragment (a fragment may not write to the
+    # sidebar). Clicking a chat re-runs the page once; the video player's frame is
+    # unchanged, so the video is not reloaded.
+    with st.sidebar:
+        st.markdown("##### 💬 Chats for this video")
+        with st.container(key="chat_new"):
+            st.button("🆕 New chat", key="new_chat_btn", use_container_width=True,
+                      on_click=start_new_chat, disabled=not st.session_state.chat_history,
+                      help="Start an empty chat. Your earlier chats stay in the list below.")
+        _side_chats = fetch_chats(st.session_state.video_id)
+        if _side_chats:
+            with st.container(key="chat_list"):
+                for _c in _side_chats:
+                    _current = _c["chat_id"] == st.session_state.chat_id
+                    st.button(chat_label(_c), key=f"chat_{_c['chat_id']}", use_container_width=True,
+                              type="primary" if _current else "secondary",
+                              on_click=open_chat, args=(st.session_state.video_id, _c))
+        else:
+            st.caption("No saved chats yet — ask a question and it appears here.")
 
     summary_and_chat()
 

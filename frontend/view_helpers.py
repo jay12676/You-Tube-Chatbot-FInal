@@ -173,13 +173,15 @@ def sources_html(sources: list[dict]) -> str:
 # ── saved chats ──────────────────────────────────────────────────────────────
 
 def chat_label(chat: dict) -> str:
-    """'24 Dec, 10:39 · What is the capital of France? (2 questions)' for the Past chats list."""
+    """Sidebar row for a saved chat: its first question, then when it was started.
+
+    Both stay the same as the chat grows, so the list never shows a stale count.
+    """
     import time as _time
-    when = _time.strftime("%d %b, %H:%M", _time.localtime(float(chat.get("last_at") or 0)))
-    q = " ".join(str(chat.get("first_question") or "").split())
-    q = q if len(q) <= 50 else q[:49].rstrip() + "…"
-    n = int(chat.get("questions") or 0)
-    return f"{when} · {q} ({n} question{'' if n == 1 else 's'})"
+    when = _time.strftime("%d %b, %H:%M", _time.localtime(float(chat.get("started_at") or 0)))
+    q = " ".join(str(chat.get("first_question") or "").split()) or "(no question)"
+    q = q if len(q) <= 34 else q[:33].rstrip() + "…"
+    return f"{q}  \n:gray[{when}]"
 
 
 def history_from_saved(messages: list[dict]) -> list[dict]:

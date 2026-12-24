@@ -78,7 +78,10 @@ def test_questions_saved_before_chat_ids_are_grouped_by_browser_session():
     assert [m["question"] for m in storage.chat_messages(VID, "s-old1")] == ["Old A", "Old B"]
 
 
-def test_chat_label_is_short_and_counts_questions():
-    label = chat_label({"last_at": 0, "first_question": "What   is " + "x" * 80, "questions": 1})
-    assert label.endswith("(1 question)") and "…" in label and "   " not in label
-    assert chat_label({"last_at": 0, "first_question": "Hi", "questions": 3}).endswith("Hi (3 questions)")
+def test_chat_label_is_short_and_shows_when_the_chat_started():
+    import time
+    label = chat_label({"started_at": 0, "first_question": "What   is " + "x" * 80, "questions": 1})
+    first, second = label.split("  \n")
+    assert first.startswith("What is x") and first.endswith("…") and len(first) <= 34
+    assert second == f":gray[{time.strftime('%d %b, %H:%M', time.localtime(0))}]"
+    assert chat_label({"started_at": 0, "first_question": "", "questions": 0}).startswith("(no question)")
