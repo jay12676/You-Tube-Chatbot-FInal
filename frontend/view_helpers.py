@@ -221,6 +221,9 @@ def fact_check_note(fc: dict | None) -> tuple[str, str] | None:
                f"statement{plural(removed)} removed from the summary.")
         if kept:
             msg += f" {kept} more could not be removed automatically — see below."
+        if checked and removed >= 3 and removed >= 0.75 * checked:
+            msg += (" Most of the summary couldn't be backed by the transcript, which is common "
+                    "for songs and clips with little speech.")
         return ("warning" if kept else "success"), msg
     if status == "flagged":
         return "warning", (f"⚠️ Fact-check found {kept} statement{plural(kept)} the video does not clearly "

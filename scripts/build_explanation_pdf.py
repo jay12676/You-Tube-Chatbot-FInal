@@ -563,7 +563,12 @@ def build():
     body(pdf, "FACT-CHECK: after the summary is written, a second call gets the same context and the "
               "summary, and returns JSON listing the EXACT QUOTES of statements the context does not "
               "support. The model never rewrites the summary — plain code deletes those quotes (a "
-              "whole bullet if the quote is most of it, otherwise just the phrase). Matching ignores "
+              "whole bullet if the quote is most of it, otherwise just the phrase). Then any heading "
+              "whose lines were ALL removed is dropped too ('Lyrics', 'Key takeaways' left empty), but "
+              "only a heading that had lines under it before the check, so a bold line that never had "
+              "sub-points is never touched; if nothing at all is left, a sentence says nothing could be "
+              "backed. When most of a summary is removed, the note under it adds that this is common "
+              "for songs and clips with little speech. Matching ignores "
               "case, markdown marks and curly quotes/dashes. Result statuses: clean, revised, flagged "
               "(problems found but not locatable — summary kept as is) or skipped (any error — the "
               "summary is never lost). It uses low reasoning effort and retries once if Groq returns "
@@ -1024,10 +1029,14 @@ def build():
         "test_saved_chats.py — questions grouped into chats (newest first, per video), a reopened "
         "chat keeps its answers, sources, check and vote, continuing sends the earlier messages, "
         "old rows grouped by browser session, and the sidebar label (first question, start time).",
+        "test_factcheck_headings.py — headings emptied by the fact-check are dropped (built from a "
+        "real dance Short's summary), a heading with a point left stays, a bold line that never had "
+        "points is untouched, '##' and 'Title:' headings, nothing left -> a sentence, and the "
+        "'mostly removed' note.",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "204 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
+    body(pdf, "210 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome over several runs (19 of 19, "
               "22 of 22 and, latest, 27 of 27 checks passed — including: summary shown while its check "
@@ -1246,6 +1255,16 @@ def build():
        "video iframe sits outside it and isn't touched. Verified headlessly (no pause: nothing "
        "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). The "
        "refresh was later slowed to 5 seconds to stop the panels flickering (see section F).")
+    qa(pdf, "The fact-check left empty headings in a summary. Why, and what did you change?",
+       "Testing an 18-second Hindi dance Short: the check removed 6 of 7 statements (each quoted a "
+       "lyric, which IS in the transcript, plus the model's own interpretation, which is not), and "
+       "'Lyrics (first few lines)' and 'Key takeaways' were left as headings with nothing under "
+       "them. The removal deleted lines but never looked at the structure. Fix: after removing, "
+       "drop a heading only if it had lines under it before and has none now (worked out from "
+       "indents and heading marks, bottom up so nested empties go too); a summary with nothing left "
+       "shows a sentence instead of going blank, and the note says when most was removed (common "
+       "for songs). 6 tests, built from that real summary; the user re-ran the Short and the "
+       "summary showed no empty headings.")
     qa(pdf, "If I come back tomorrow to the same video, can I continue my chat?",
        "At first no: the chat lived only in the browser session, so a refresh or a new day "
        "started empty, although every question was already in the audit table. Now each question "

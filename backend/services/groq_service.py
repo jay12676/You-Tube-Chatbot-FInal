@@ -286,6 +286,61 @@ def _strip_quote_from_line(line: str, quote: str) -> str | None:
     return new
 
 
+_BULLET = re.compile(r"^([-*•+]|\d+[.)])\s+")
+
+# Shown when the fact-check removed every line of a summary.
+NOTHING_BACKED_TEXT = ("Nothing in this summary could be backed by the transcript of the part you "
+                       "watched (common for songs and clips with little speech). See the removed "
+                       "statements below.")
+
+
+def _line_depth(line: str) -> int:
+    """How deep a summary line sits: '#' headings at the top, then a bold title line,
+    then bullets and text by their indent (a larger number sits under a smaller one)."""
+    stripped = line.expandtabs(4).lstrip()
+    hashes = re.match(r"^(#{1,6})\s", stripped)
+    if hashes:
+        return len(hashes.group(1)) - 10
+    indent = len(line.expandtabs(4)) - len(stripped)
+    if not _BULLET.match(stripped) and _is_heading(line):
+        return indent - 1                      # a bold title line holds the text under it
+    return indent
+
+
+def _is_heading(line: str) -> bool:
+    """A line that only titles what comes under it: '## Lyrics', '**Key takeaways**',
+    '- **Lyrics (first few lines)**' or 'Recurrent motifs:'."""
+    s = line.strip()
+    if re.match(r"^#{1,6}\s", s):
+        return True
+    s = _BULLET.sub("", s)
+    return bool(re.fullmatch(r"(\*\*|__)[^*_]+(\*\*|__):?", s) or (s.endswith(":") and len(s) < 80))
+
+
+def _drop_emptied_headings(original: list[str], current: list[str]) -> list[str]:
+    """Blank out headings whose lines were ALL removed by the fact-check.
+
+    Only a heading that had lines under it before the check and has none left is
+    dropped, so a bold line that never had sub-points is never touched. Works from
+    the bottom up, so a heading left empty by an emptied sub-heading goes too.
+    """
+    cur = list(current)
+    depth = [_line_depth(ln) if ln.strip() else None for ln in original]
+    for i in range(len(original) - 1, -1, -1):
+        if not cur[i].strip() or not _is_heading(original[i]):
+            continue
+        block = []                             # the lines under this heading
+        for j in range(i + 1, len(original)):
+            if depth[j] is None:
+                continue
+            if depth[j] <= depth[i]:
+                break
+            block.append(j)
+        if block and not any(cur[j].strip() for j in block):
+            cur[i] = ""
+    return cur
+
+
 def _remove_quotes(summary: str, quotes: list[str]) -> tuple[str, list[bool]]:
     """Delete each quoted statement from `summary`. Returns (new_summary, found_flags)."""
     lines = summary.split("\n")
@@ -299,6 +354,8 @@ def _remove_quotes(summary: str, quotes: list[str]) -> tuple[str, list[bool]]:
                 hit = True
                 break
         found.append(hit)
+    if any(found):
+        lines = _drop_emptied_headings(summary.split("\n"), lines)
     kept = [ln for ln, orig in zip(lines, summary.split("\n")) if ln.strip() or not orig.strip()]
     text = "\n".join(kept)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
@@ -455,6 +512,8 @@ Output JSON only — no prose, no markdown fences."""
             return _result(summary, "clean", usage, checked=checked)
 
         new_summary, found = _remove_quotes(summary, [i["claim"] for i in items])
+        if not new_summary.strip():
+            new_summary = NOTHING_BACKED_TEXT
         removed = [i for i, ok in zip(items, found) if ok]
         kept = [i for i, ok in zip(items, found) if not ok]
         if removed:
