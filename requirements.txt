@@ -1,15 +1,16 @@
-fastapi
-uvicorn[standard]
-yt-dlp[default]>=2026.4.7
-httpx
-python-dotenv
-streamlit
-requests
-pydantic
-groq
-youtube-transcript-api
-google-genai
-fpdf2
-uharfbuzz
-langfuse>=5.3
-pytest              # only to run the tests
+# Versions are pinned to the ones the tests pass with, so every install gets the same.
+fastapi==0.136.3
+uvicorn[standard]==0.49.0
+yt-dlp[default]>=2026.12.12   # newer is OK: YouTube changes often and yt-dlp must keep up
+httpx==0.28.1
+python-dotenv==1.2.2
+streamlit==1.58.0
+requests==2.34.2
+pydantic==2.13.4
+groq==1.4.0
+youtube-transcript-api==1.2.4
+google-genai==2.8.0
+fpdf2==2.8.7
+uharfbuzz==0.57.0
+langfuse==5.3.0
+pytest==9.0.3   # only to run the tests
