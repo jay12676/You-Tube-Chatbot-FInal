@@ -1,0 +1,23 @@
+# Runs all the tests on every push and pull request.
+# The live server only installs a new commit on main after this passes.
+# No API keys are needed: the tests replace every outside service with a fake.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install packages
+        run: pip install -r requirements.txt
+      - name: Run tests
+        run: python -m pytest -q
