@@ -1,6 +1,6 @@
 # Demo guide: YouTube Smart Chatbot
 
-A 10-minute walkthrough for showing the project to someone, such as an interviewer. Each step says what to click and what to say. Do the "Before the demo" part first, so nothing waits on a download or a quota while someone is watching.
+A 12-minute walkthrough for showing the project to someone, such as an interviewer. Each step says what to click and what to say. Do the "Before the demo" part first, so nothing waits on a download or a quota while someone is watching.
 
 ---
 
@@ -19,6 +19,7 @@ A 10-minute walkthrough for showing the project to someone, such as an interview
 3. **Open Langfuse** (https://cloud.langfuse.com) in a second browser tab and log in. Leave it on **Tracing → Traces**.
 4. **Run the test set once** if you haven't today: `python -m evals.chat_eval --run-name "demo day"`. It takes about 5 minutes, so the score is ready before you start.
 5. **Mind the free-tier quotas.** Groq and Gemini have daily limits (Gemini: about 20 video analyses a day). A demo uses about 10 Groq requests and a test-set run about 30. Don't re-transcribe during a demo.
+6. **Have one earlier chat ready.** On Pizza Galleria, ask one question the day before (for example *What is Pizza Galleria?*). When you load the video in the demo, that chat opens and is listed in the left sidebar, so you can show saved chats in step 5.
 
 ---
 
@@ -32,9 +33,9 @@ A 10-minute walkthrough for showing the project to someone, such as an interview
 
 - Paste the Pizza Galleria link and click **Transcribe**. It loads at once, because it's saved.
 - Press play. The words appear one by one as they're spoken.
-- Open **📺 Visual Timeline**.
+- Open **📺 Visual Timeline**, then click a **▶ time** in it. The video jumps to that moment. The times in **Full Transcript Text** work the same way.
 
-> "Two things run in parallel when a video is first loaded: the transcript (YouTube captions, or Deepgram speech-to-text when there are none) and a Gemini vision model that describes what's on screen every 30 seconds. The second load came from SQLite, so it used no AI calls."
+> "Two things run in parallel when a video is first loaded: the transcript (YouTube captions, or Deepgram speech-to-text when there are none) and a Gemini vision model that describes what's on screen every 30 seconds. The second load came from SQLite, so it used no AI calls. The timeline only shows what I've already watched, so it doesn't spoil the rest."
 
 ### 3. Summary up to the pause point (1 minute)
 
@@ -44,6 +45,8 @@ A 10-minute walkthrough for showing the project to someone, such as an interview
 > "The summary only covers what I've watched, so it doesn't spoil the rest. A second AI pass then checks each statement against the transcript and removes anything the video doesn't say. It shows me what was removed. The check runs after the summary is on screen, so it doesn't slow the answer down."
 
 ### 4. Ask questions (2 minutes)
+
+- Click **🆕 New chat** in the left sidebar, so the questions start in a fresh chat. The question box now says *⏸️ Pause the video where you are, then ask your question…*, because a new chat needs to know how far you've watched.
 
 Ask these three questions one at a time:
 
@@ -59,26 +62,34 @@ Ask these three questions one at a time:
 
 > "Viewers can rate answers. The vote goes on the audit row and into Langfuse as a score, next to the automatic check."
 
-### 5. Another language (1 minute)
+### 5. Saved chats (1 minute)
+
+- Ask *Which question did I ask first?* It answers from the conversation, not the transcript.
+- Point at the left sidebar: **💬 Chats for this video** now lists two chats, the one from yesterday and this one. Each row shows its first question and when it started.
+- Click yesterday's chat. It opens with its answers, sources and votes. Click today's chat to come back. The video keeps playing while you switch.
+
+> "Like ChatGPT, every chat is saved per video. Each question carries a chat id, so the audit table can group the questions into chats. If you come back tomorrow and paste the same link, your last chat opens and you carry on, or you start a new one. The model gets the earlier messages too, so follow-up questions work. Facts about the video still come only from the transcript."
+
+### 6. Another language (1 minute)
 
 - Load the Tamil Short. The badge says **TA**.
 
 > "YouTube labelled this video as Korean. The app reads the script the words are written in, so the badge says Tamil. Deepgram's nova-3 multi model handles mixed languages, like Hindi and English in one sentence."
 
-### 6. Study notes PDF (1 minute, optional)
+### 7. Study notes PDF (1 minute, optional)
 
 - Back on Pizza Galleria, click **📄 Generate Study Notes PDF** and choose **up to pause**.
 
 > "It takes screenshots straight from YouTube's HLS stream, a few seconds per picture, four at a time, instead of downloading the whole video. The notes are sized to fit Groq's free-tier limit of 8,000 tokens a minute. For a film it writes scene notes instead of a made-up lesson."
 
-### 7. Audit trail (1 minute)
+### 8. Audit trail (1 minute)
 
 - Click **📜 Audit trail & saved videos**.
 - Point at the totals, the cost estimate, the per-day chart, and the **Check** and **Feedback** columns.
 
 > "Every video load, summary and question is logged with what each AI service used: Groq and Gemini tokens, and Deepgram audio minutes. There's an estimated cost at paid prices. This is the in-app view. Langfuse is the developer view."
 
-### 8. Langfuse: tracing (2 minutes)
+### 9. Langfuse: tracing (2 minutes)
 
 Switch to the Langfuse tab and open **Tracing → Traces**.
 
@@ -88,7 +99,7 @@ Switch to the Langfuse tab and open **Tracing → Traces**.
 
 > "Each user action is one trace, grouped by browser session and tagged with the video. The check runs in a separate request after the answer is shown. It still nests inside the same trace: I pass the trace and span ids back to the backend. So one question is one row, with its quality score attached. If Langfuse is down or the keys are missing, the app works exactly the same."
 
-### 9. Langfuse: the test set (1 minute)
+### 10. Langfuse: the test set (1 minute)
 
 - Open **Datasets → youtube-chatbot-questions → Runs**. Open a run, or select two runs to compare them.
 
@@ -103,8 +114,10 @@ Switch to the Langfuse tab and open **Tracing → Traces**.
 | Why Groq? | Very fast, and it has a free tier. The model is gpt-oss-120b. Everything is sized for its 8,000-tokens-a-minute limit, and the app waits out per-minute limits instead of failing. |
 | How do you stop hallucinations? | Answers use only the watched transcript, must cite line numbers, and are checked against those lines by a second request. Summaries are fact-checked and unsupported lines removed. Both checks are second opinions, not guarantees. |
 | Why not a vector database? | One video's transcript up to the pause point fits in the prompt, so every line can be numbered and cited exactly. A vector store would matter for searching many videos at once. |
+| Does the chatbot remember the conversation? | Yes. Each chat's earlier messages are sent with the next question, and every chat is saved in SQLite per video, so you can reopen it later from the sidebar. |
+| What if a video has no captions? | The audio is downloaded and sent to Deepgram (nova-3, multi-language) in parallel chunks. The audio file is deleted afterwards. |
 | What happens when a quota runs out? | Each service's rate-limit error becomes one plain sentence in the app: what happened and when it will work again. Saved copies keep working. |
-| How is it tested? | A pytest suite (about 200 tests, no network: the AI services are mocked), a browser test of the UI, and the 15-question test set against the real chatbot. |
+| How is it tested? | A pytest suite (about 210 tests, no network: the AI services are mocked), a browser test of the UI, and the 15-question test set against the real chatbot. |
 | What does it cost? | On free tiers, nothing. The audit page estimates the cost at paid prices. A question is about 3,000 tokens, roughly $0.0005. |
 | What would you do next? | Run the test set automatically on every change, add login before putting it online, and support searching across all saved videos. |
 
