@@ -175,6 +175,7 @@ class ChatRequest(BaseModel):
     sid: str | None = None               # audit-trail context
     video_id: str | None = None
     video_title: str | None = None
+    chat_id: str | None = None           # which saved conversation this question belongs to
 
 
 class ChatResponse(BaseModel):
@@ -676,7 +677,8 @@ def chat_about_video(request: ChatRequest):
         with tracing.observe("chat", new_trace=True, session_id=request.sid, video_id=request.video_id,
                              input={"question": request.question, "video": request.video_title,
                                     "pause_time": request.pause_time,
-                                    "earlier_messages": len(history)}) as trace:
+                                    "earlier_messages": len(history),
+                                    "chat_id": request.chat_id}) as trace:
             res = chat_with_sources(
                 question=request.question,
                 segments=request.segments,
@@ -692,7 +694,7 @@ def chat_about_video(request: ChatRequest):
                question=request.question, answer=res["answer"], sources=res["sources"],
                model=res.get("model"), latency_ms=res.get("latency_ms"),
                prompt_tokens=res.get("prompt_tokens"), completion_tokens=res.get("completion_tokens"),
-               requests=res.get("requests"),
+               requests=res.get("requests"), chat_id=request.chat_id,
                extra={"pause_time": request.pause_time, "trace_id": trace.trace_id})
 
         return ChatResponse(answer=res["answer"], sources=res["sources"],
@@ -925,6 +927,18 @@ def audit_list(q: str | None = None, kind: str | None = None, video_id: str | No
                limit: int = 200, offset: int = 0):
     """Audit-trail rows (newest first), filtered by text, kind or video."""
     return {"events": _safe(storage.query_events, q, kind, video_id, limit, offset) or []}
+
+
+@app.get("/api/chats")
+def chats_list(video_id: str):
+    """Saved chats about one video, most recently used first (to continue one, or pick an older one)."""
+    return {"chats": _safe(storage.list_chats, video_id) or []}
+
+
+@app.get("/api/chats/messages")
+def chat_open(video_id: str, chat_id: str):
+    """The questions and answers of one saved chat, oldest first."""
+    return {"messages": _safe(storage.chat_messages, video_id, chat_id) or []}
 
 
 @app.get("/api/audit/stats")

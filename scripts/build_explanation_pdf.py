@@ -205,6 +205,8 @@ def build():
         "shows you what it removed.",
         "SAVED COPIES: a video is saved the first time; the same link loads instantly afterwards "
         "with no AI quota spent.",
+        "SAVED CHATS: come back to a video later and its last chat continues where you left it; "
+        "a Past chats list opens older chats and New chat starts fresh.",
         "AUDIT TRAIL: a page that logs every question, summary and video load — with answer "
         "speed, what each AI service used (Groq and Gemini tokens, Deepgram audio minutes) and "
         "an estimated cost.",
@@ -418,6 +420,8 @@ def build():
         "cites; adds the result to the answer's audit row and Langfuse trace",
         "/api/chat/feedback — a viewer's thumbs up (1) or down (0) on an answer, or null to "
         "take it back; written on the audit row and as the Langfuse score user_feedback",
+        "/api/chats, /api/chats/messages — the saved chats about one video (newest first) and "
+        "the questions and answers of one of them, so a chat can be continued later",
         "/api/audit,/api/audit/stats — the logged events and their totals; DELETE /api/audit "
         "clears the history",
         "/api/cache, DELETE /api/cache/{video_id} — list or delete saved videos",
@@ -617,7 +621,8 @@ def build():
               "language, the transcript (segments + words) and the visual moments, plus when it was "
               "saved and when visuals were last attempted. 'events' is the audit trail: kind "
               "(transcribe, cache_hit, summary, chat), session id, video, question, answer, sources, "
-              "model, latency, token counts and an estimated cost. A third table, 'usage', keeps one "
+              "model, latency, token counts, an estimated cost and, for questions, a chat_id "
+              "saying which conversation they belong to. A third table, 'usage', keeps one "
               "row per outside service an event used: provider (groq, gemini, deepgram), model, "
               "tokens in/out, audio seconds, the number of REQUESTS actually sent, and that "
               "service's estimated cost. The event's own token and cost columns are the totals.")
@@ -717,7 +722,7 @@ def build():
               "memory that survives.")
     h2(pdf, "Session state")
     body(pdf, "transcript_data, visual_segments, video_id, pause_time, summary, chat_history, "
-              "notes_pdf persist across re-runs and reset on a new video. A random per-session id "
+              "chat_id (the saved conversation new questions go into), notes_pdf persist across re-runs and reset on a new video. A random per-session id "
               "(sid) is also kept; it is sent with every set/get of the pause point so the backend "
               "stores one pause per browser session instead of one global value.")
     h2(pdf, "The video player + live transcript sync")
@@ -803,7 +808,17 @@ def build():
         "playlist' button, so one bad video never strands the user. A playlist panel also notes "
         "how many private/deleted videos were skipped when it loaded. A '⏭️ Next → <title>' "
         "button moves to the next playlist video at any time.",
-        "A 'Clear Chat' button empties the chat history for the current video.",
+        "SAVED CHATS: every question is saved with a chat_id. When a video loads, its most recent "
+        "chat opens again (questions, answers, sources, answer checks and the viewer's thumbs up/down), "
+        "and the chatbot is sent those earlier messages, so the conversation simply continues — "
+        "even the next day, without making a summary first. A 'Past chats about this video' "
+        "list opens any earlier chat, and a 'New chat' button starts an empty one (it replaced "
+        "'Clear Chat'; nothing is deleted). Questions saved before chats had ids are grouped by "
+        "the browser session they were asked in. In a reopened chat with no pause, a question "
+        "uses the pause point of the chat's last answer; with no pause at all it asks the viewer "
+        "to pause first. The chatbot may answer questions about the conversation itself ('what "
+        "did I ask first?') from the earlier messages; facts about the video still come only from "
+        "the transcript.",
         "Waiting limits on the frontend (how long it waits for the backend before giving up): "
         "chat 60 s, answer check 120 s, summary 120 s, fact-check 300 s (it may wait out Groq's "
         "per-minute limit), study-notes export 240 s, loading a video 600 s.",
@@ -998,10 +1013,13 @@ def build():
         "run with Groq mocked, a missing transcript, rate-limit waits, the dataset created once, "
         "an answer that is only 'SOURCES: none' turned into a sentence, and feedback: saved, "
         "replaced, taken back, bad values refused, working without Langfuse.",
+        "test_saved_chats.py — questions grouped into chats (newest first, per video), a reopened "
+        "chat keeps its answers, sources, check and vote, continuing sends the earlier messages, "
+        "old rows grouped by browser session, and the Past chats label.",
     ])
     body(pdf, "tests/conftest.py points the database at a temporary file for every test, so tests "
               "never touch the real data/app.db.")
-    body(pdf, "199 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
+    body(pdf, "204 tests pass (plus 3 optional PDF-text checks that skip without PyMuPDF). Real-network "
               "behaviour (YouTube, Gemini, Groq) is checked by hand against a running backend, and the "
               "new features were also driven end to end in headless Chrome over several runs (19 of 19, "
               "22 of 22 and, latest, 27 of 27 checks passed — including: summary shown while its check "
@@ -1220,6 +1238,19 @@ def build():
        "video iframe sits outside it and isn't touched. Verified headlessly (no pause: nothing "
        "shown; paused at 1:00: 20 of 52 moments and 2 paragraphs; checkboxes reveal all). The "
        "refresh was later slowed to 5 seconds to stop the panels flickering (see section F).")
+    qa(pdf, "If I come back tomorrow to the same video, can I continue my chat?",
+       "At first no: the chat lived only in the browser session, so a refresh or a new day "
+       "started empty, although every question was already in the audit table. Now each question "
+       "is saved with a chat_id; loading a video reopens its latest chat and sends the earlier "
+       "messages to the model, a 'Past chats' list opens older ones and 'New chat' starts fresh. "
+       "Old rows without a chat_id are grouped by browser session, so earlier conversations "
+       "appear too. Tested with 5 new tests and in the real app in headless Chrome: the latest "
+       "chat continued on load, an older chat opened with its saved votes, and asked 'which "
+       "question did I ask first in this chat?' the bot named it. That last one first failed "
+       "('not in the transcript') because the prompt allowed only transcript facts; one sentence "
+       "now lets it answer questions about the conversation itself. Limits: there is no login, "
+       "so everyone on the same computer shares the saved chats, and they are kept for 90 days "
+       "like the rest of the audit trail.")
     qa(pdf, "Can you click a time in the Full Transcript or Visual Timeline to jump the video?",
        "At first no: only the live transcript and the chat sources were clickable; the other two "
        "panels showed their times as plain text, which a tester noticed. Fix: both panels are now "

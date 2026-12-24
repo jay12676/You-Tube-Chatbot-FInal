@@ -123,6 +123,8 @@ def _connect():
 
 def _upgrade(conn) -> None:
     """Bring a database made by an older version up to date (safe to run every start)."""
+    if "chat_id" not in {r[1] for r in conn.execute("PRAGMA table_info(events)")}:
+        conn.execute("ALTER TABLE events ADD COLUMN chat_id TEXT")   # which conversation a question is in
     cols = {r[1] for r in conn.execute("PRAGMA table_info(usage)")}
     if "requests" not in cols:
         conn.execute("ALTER TABLE usage ADD COLUMN requests INTEGER")
@@ -268,7 +270,8 @@ def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
               answer: str | None = None, sources: list | None = None, model: str | None = None,
               latency_ms: int | None = None, prompt_tokens: int | None = None,
               completion_tokens: int | None = None, extra: dict | None = None,
-              usage: list[dict] | None = None, requests: int | None = None) -> int:
+              usage: list[dict] | None = None, requests: int | None = None,
+              chat_id: str | None = None) -> int:
     """
     Record one thing the AI/app did. Returns the new row id.
 
@@ -291,12 +294,14 @@ def log_event(kind: str, *, sid: str | None = None, video_id: str | None = None,
     with _connect() as conn:
         cur = conn.execute(
             """INSERT INTO events (ts, kind, sid, video_id, video_title, question, answer, sources,
-                                   model, latency_ms, prompt_tokens, completion_tokens, cost_usd, extra)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                   model, latency_ms, prompt_tokens, completion_tokens, cost_usd, extra,
+                                   chat_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (time.time(), kind, (sid or "")[:64] or None, video_id, video_title, question, answer,
              json.dumps(sources, ensure_ascii=False) if sources is not None else None,
              model, latency_ms, prompt_tokens, completion_tokens, cost,
-             json.dumps(extra, ensure_ascii=False) if extra is not None else None),
+             json.dumps(extra, ensure_ascii=False) if extra is not None else None,
+             (chat_id or "")[:64] or None),
         )
         event_id = int(cur.lastrowid)
         conn.executemany(
@@ -389,6 +394,46 @@ def query_events(q: str | None = None, kind: str | None = None, video_id: str | 
     params += [max(1, min(int(limit), 1000)), max(0, int(offset))]
     with _connect() as conn:
         return _attach_usage(conn, [_event_row(r) for r in conn.execute(sql, params).fetchall()])
+
+
+# ───────────────────────── saved chats ─────────────────────────
+# A chat is the questions asked about one video in one conversation. Each question's
+# audit row carries its chat_id. Rows saved before chats had ids are grouped by the
+# browser session they were asked in ("s-<sid>"), so older conversations show up too.
+
+_CHAT_KEY = "COALESCE(chat_id, 's-' || COALESCE(sid, ''))"
+
+
+def list_chats(video_id: str, limit: int = 30) -> list[dict]:
+    """Saved chats about one video, most recently used first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT {_CHAT_KEY} AS cid, ts, question FROM events "
+            "WHERE kind = 'chat' AND video_id = ? ORDER BY ts, id", (video_id,)).fetchall()
+    chats: dict[str, dict] = {}
+    for r in rows:
+        c = chats.setdefault(r["cid"], {"chat_id": r["cid"], "started_at": r["ts"],
+                                        "first_question": r["question"] or "", "questions": 0})
+        c["questions"] += 1
+        c["last_at"] = r["ts"]
+    return sorted(chats.values(), key=lambda c: c["last_at"], reverse=True)[:max(1, int(limit))]
+
+
+def chat_messages(video_id: str, chat_id: str) -> list[dict]:
+    """The questions and answers of one saved chat, oldest first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT id, ts, question, answer, sources, extra FROM events "
+            f"WHERE kind = 'chat' AND video_id = ? AND {_CHAT_KEY} = ? ORDER BY ts, id",
+            (video_id, chat_id)).fetchall()
+    out = []
+    for r in rows:
+        extra = _loads(r["extra"], {}) or {}
+        out.append({"event_id": r["id"], "ts": r["ts"], "question": r["question"] or "",
+                    "answer": r["answer"] or "", "sources": _loads(r["sources"], []) or [],
+                    "pause_time": extra.get("pause_time"), "support": extra.get("support"),
+                    "feedback": extra.get("feedback"), "trace_id": extra.get("trace_id")})
+    return out
 
 
 def event_stats(days: int = 30) -> dict:

@@ -170,6 +170,38 @@ def sources_html(sources: list[dict]) -> str:
     )
 
 
+# ── saved chats ──────────────────────────────────────────────────────────────
+
+def chat_label(chat: dict) -> str:
+    """'24 Dec, 10:39 · What is the capital of France? (2 questions)' for the Past chats list."""
+    import time as _time
+    when = _time.strftime("%d %b, %H:%M", _time.localtime(float(chat.get("last_at") or 0)))
+    q = " ".join(str(chat.get("first_question") or "").split())
+    q = q if len(q) <= 50 else q[:49].rstrip() + "…"
+    n = int(chat.get("questions") or 0)
+    return f"{when} · {q} ({n} question{'' if n == 1 else 's'})"
+
+
+def history_from_saved(messages: list[dict]) -> list[dict]:
+    """Turn a saved chat (one row per question) back into the chat's message list.
+
+    Each answer gets a stable 'mid' from its audit row, so its 👍/👎 widget keeps the
+    same key every time the chat is opened, and 'feedback' as the widget value
+    (1 = 👍, 0 = 👎, None = no vote).
+    """
+    out: list[dict] = []
+    for m in messages:
+        out.append({"role": "user", "content": m.get("question", "")})
+        out.append({
+            "role": "assistant", "content": m.get("answer", ""), "sources": m.get("sources") or [],
+            "pause": m.get("pause_time"), "support": m.get("support"), "check_pending": False,
+            "question": m.get("question", ""), "event_id": m.get("event_id"),
+            "trace_id": m.get("trace_id"), "mid": f"e{m.get('event_id')}",
+            "feedback": {"up": 1, "down": 0}.get(m.get("feedback")),
+        })
+    return out
+
+
 def fact_check_note(fc: dict | None) -> tuple[str, str] | None:
     """(level, message) describing a fact-check result for the summary card, or None."""
     if not fc:

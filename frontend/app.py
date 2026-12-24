@@ -17,7 +17,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # find view_helpers however it's launched
 from view_helpers import (
     clock, moments_up_to, transcript_blocks, transcript_html, transcript_text,
-    timeline_html, saved_ago, sources_html, fact_check_note, support_note, prefer_ipv4,
+    timeline_html, chat_label, history_from_saved, saved_ago, sources_html, fact_check_note,
+    support_note, prefer_ipv4,
 )
 
 # Load .env from the frontend/ directory (same folder as this file)
@@ -456,6 +457,50 @@ def backend_clear_pause(timeout: float = 3) -> None:
                       json={"time": None, "sid": get_session_id()}, timeout=timeout)
     except Exception:
         pass
+
+
+def fetch_chats(video_id: str | None) -> list[dict]:
+    """Saved chats about this video, most recently used first ([] if none or unreachable)."""
+    if not video_id:
+        return []
+    try:
+        r = requests.get(f"{BACKEND_URL}/api/chats", params={"video_id": video_id}, timeout=5)
+        return r.json().get("chats", []) if r.status_code == 200 else []
+    except Exception:
+        return []
+
+
+def open_chat(video_id: str, chat: dict) -> None:
+    """Load a saved chat into the chat box; new questions continue it."""
+    try:
+        r = requests.get(f"{BACKEND_URL}/api/chats/messages",
+                         params={"video_id": video_id, "chat_id": chat["chat_id"]}, timeout=5)
+        saved = r.json().get("messages", []) if r.status_code == 200 else []
+    except Exception:
+        saved = []
+    history = history_from_saved(saved)
+    for m in history:                     # show each answer's saved 👍/👎
+        if m.get("mid") and m.get("feedback") is not None:
+            st.session_state[f"fb_{m['mid']}"] = m["feedback"]
+    st.session_state.chat_history = history
+    st.session_state.chat_id = chat["chat_id"]
+    st.session_state.chat_resumed_at = chat.get("last_at")
+
+
+def start_new_chat() -> None:
+    """An empty chat for the same video; earlier chats stay saved under Past chats."""
+    st.session_state.chat_history = []
+    st.session_state.chat_id = uuid.uuid4().hex
+    st.session_state.chat_resumed_at = None
+
+
+def open_latest_chat(video_id: str) -> None:
+    """When a video loads, continue its most recent chat (or start a new one)."""
+    chats = fetch_chats(video_id)
+    if chats:
+        open_chat(video_id, chats[0])
+    else:
+        start_new_chat()
 
 
 def render_visual_timeline(visual_segments: list, query: str = "") -> None:
@@ -1167,6 +1212,10 @@ if "summary" not in st.session_state:
     st.session_state.check_pending = False
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
+if "chat_id" not in st.session_state:
+    st.session_state.chat_id = uuid.uuid4().hex   # the saved conversation new questions go into
+if "chat_resumed_at" not in st.session_state:
+    st.session_state.chat_resumed_at = None       # when the reopened chat was last used
 if "chatbot_active" not in st.session_state:
     st.session_state.chatbot_active = False
 if "summary_loading" not in st.session_state:
@@ -1332,6 +1381,7 @@ if _url_to_transcribe:
                 st.session_state.from_cache = bool(data.get("from_cache"))
                 st.session_state.cached_at = data.get("cached_at")
                 st.session_state.load_notices = data.get("notices") or []
+                open_latest_chat(data["video_id"])     # pick up where the viewer left off
                 st.session_state.is_loading = False
                 progress_container.empty()
                 st.rerun()
@@ -1819,9 +1869,40 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                                                       "reason": f"could not reach the backend ({type(_e).__name__})"}
                 rerun_fragment()
 
-        # Chat interface
-        if st.session_state.chatbot_active and st.session_state.summary:
+        # Chat interface — after a summary, or straight away when this video has saved chats
+        # (so yesterday's conversation can be continued without making a summary first).
+        _vid = st.session_state.video_id
+        _chats = fetch_chats(_vid)
+        if (st.session_state.chatbot_active and st.session_state.summary) or _chats \
+                or st.session_state.chat_history:
             st.markdown("#### 💬 Ask Doubts About This Video")
+
+            # Past chats + New chat. The current chat is listed even before it is saved.
+            _by_id = {c["chat_id"]: c for c in _chats}
+            _ids = list(_by_id)
+            if st.session_state.chat_id not in _by_id:
+                _ids.insert(0, st.session_state.chat_id)
+            _pick_key = f"chat_pick_{_vid}"
+            st.session_state[_pick_key] = st.session_state.chat_id
+
+            def _switch_chat():
+                _cid = st.session_state.get(_pick_key)
+                if _cid in _by_id and _cid != st.session_state.chat_id:
+                    open_chat(_vid, _by_id[_cid])
+
+            _c1, _c2 = st.columns([4, 1], vertical_alignment="bottom")
+            with _c1:
+                st.selectbox(
+                    "🗂️ Past chats about this video", _ids, key=_pick_key, on_change=_switch_chat,
+                    format_func=lambda cid: chat_label(_by_id[cid]) if cid in _by_id else "🆕 New chat",
+                )
+            with _c2:
+                st.button("🆕 New chat", key="new_chat_btn", use_container_width=True,
+                          on_click=start_new_chat, disabled=not st.session_state.chat_history)
+            if st.session_state.chat_history and st.session_state.chat_resumed_at:
+                st.caption(f"↩️ Continuing your earlier chat (last used "
+                           f"{saved_ago(st.session_state.chat_resumed_at)}). The chatbot remembers "
+                           "these questions; click 🆕 New chat to start fresh.")
 
             # Messages live in their own container, created BEFORE the input box, so
             # a new question can be drawn straight away (in the right place, above
@@ -1855,6 +1936,19 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
             # Input — only this fragment reruns on submit, video is untouched
             user_question = st.chat_input("Type your question here...")
 
+            # Answer from the video up to where the viewer LAST paused — they may have
+            # watched on since the summary was made. Falls back to the summary's pause
+            # point, then (in a reopened chat) to where the last answer was asked.
+            ask_pause = 0.0
+            if user_question:
+                _last = next((m.get("pause") for m in reversed(st.session_state.chat_history)
+                              if m.get("pause")), None)
+                ask_pause = float(backend_get_pause() or st.session_state.pause_time or _last or 0)
+                if ask_pause <= 0:
+                    st.warning("⏸️ Play the video and pause it where you are, then ask — the "
+                               "chatbot answers from the part you have watched.")
+                    user_question = None
+
             if user_question:
                 st.session_state.chat_history.append({"role": "user", "content": user_question})
 
@@ -1864,11 +1958,6 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                         st.write(user_question)
                     with st.chat_message("assistant"):
                         st.write("⏳ Thinking…")
-
-                # Answer from the video up to where the viewer LAST paused — they may
-                # have watched on since the summary was made. Falls back to the
-                # summary's pause point if the player hasn't reported one.
-                ask_pause = float(backend_get_pause() or st.session_state.pause_time or 0)
 
                 # Nothing that draws on screen sits between the slow request and
                 # saving its answer, so the answer is never lost if the page is
@@ -1888,6 +1977,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                             "sid": get_session_id(),
                             "video_id": st.session_state.video_id,
                             "video_title": st.session_state.video_title,
+                            "chat_id": st.session_state.chat_id,
                         },
                         timeout=60,
                     )
@@ -1921,11 +2011,6 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                 value=True,
                 key="answer_check_opt",
             )
-
-            if st.session_state.chat_history:
-                if st.button("🗑️ Clear Chat", key="clear_chat_btn"):
-                    st.session_state.chat_history = []
-                    rerun_fragment()
 
             # Second step: check the newest answer that is already on screen. Its flag is
             # cleared before the request, so an interrupted check is never sent twice.

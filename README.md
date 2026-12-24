@@ -25,6 +25,7 @@ An intelligent YouTube companion that shows a **live word-by-word transcript** s
 - **🧪 Chatbot test set with a score** — 15 fixed questions about 3 saved videos, each with a known answer (including questions the video does *not* answer, where the right reply is "the video doesn't say"). `python -m evals.chat_eval` asks them all, grades every answer and prints the score; with Langfuse on, each run is saved as a Langfuse **experiment** so runs can be compared side by side
 - **⚡ Saved transcripts** — a video is saved the first time it is transcribed; pasting the same link again loads it instantly and uses no AI quota (🔄 Re-transcribe forces a fresh copy)
 - **📜 Audit trail page** — every question, summary and video load is logged: totals, answer speed, estimated AI cost, charts per day, search, filters, CSV download, and a list of saved videos you can delete
+- **💬 Saved chats** — come back to a video later (even the next day) and its last chat opens again, and the chatbot remembers it, so you just keep asking. A **Past chats** list opens any earlier chat about that video, and **🆕 New chat** starts a fresh one (old chats are kept)
 - Resume video without losing chat history
 - Parallel processing — transcript ∥ visual analysis, and notes ∥ frame extraction — for fast turnaround
 
@@ -199,6 +200,9 @@ project/
 6. Ask questions in the chatbot → answers are grounded in both the transcript and the on-screen visuals, with clickable source times underneath. Right after the answer appears, it is checked against the lines it cites (only those lines and their neighbours are sent, so the check is small and fast — under a second in testing) and the result is shown under the answer
 7. Click **📄 Generate Study Notes PDF** (choose *whole video* or *up to pause*) → download a study pack of slide screenshots + teaching notes + key takeaways. Screenshots are taken straight from YouTube's chunked (HLS) stream, 4 at a time, so only a few seconds of video are fetched per picture instead of the whole file (a 20-minute video: about 25 s instead of about 3 min); the full download is only a fallback. The PDF has at most 20 sections (about one a minute for a 20-minute video) so the notes request fits Groq's free-tier limit of 8,000 tokens a minute. Each screenshot is taken at the second Gemini says best shows that moment, never past the pause point. Videos saved before this feature need one **🔄 Re-transcribe** to get those best seconds
 8. Resume the video — transcript continues, chat history is preserved
+9. Come back to the video later → its most recent chat continues (see **Saved chats** below)
+
+**Saved chats:** every question is saved with the id of the chat it was asked in. When a video loads, its most recent chat opens again — questions, answers, sources, answer checks and your 👍/👎 — and the earlier messages are sent to the chatbot with each new question, so follow-ups like "why is that?" or "what did I ask first?" work. You don't need a new summary first: in a reopened chat a question uses the pause point of the chat's last answer, unless you pause the video again. **🗂️ Past chats about this video** opens any earlier chat, and **🆕 New chat** starts an empty one (it replaced *Clear Chat*; nothing is deleted). Questions asked before this feature are grouped by the browser visit they were asked in. There is no login, so everyone using the app on the same computer sees the same chats; they are kept for 90 days, like the audit trail.
 
 **Saved copies:** the first transcription of a video is saved in `data/app.db`. Pasting the same link again (within 30 days) loads it in under a second, without calling YouTube, Deepgram, Gemini or Groq. If the visual analysis failed the first time (e.g. Gemini quota), it is retried at most once an hour. Click **🔄 Re-transcribe** to force a fresh copy.
 
@@ -237,9 +241,11 @@ Each question gets the real chatbot answer and the answer check, then two scores
 | POST | `/api/playlist` | Fetch all video metadata from a playlist URL |
 | POST | `/api/summarize` | Generate AI summary (spoken + visual) up to pause point, fact-checked unless `fact_check: false` |
 | POST | `/api/fact_check` | Fact-check a summary that is already shown (the app shows the summary first, then checks it here); waits out Groq's per-minute limit, and adds the result to the summary's audit row |
-| POST | `/api/chat` | Ask a question via RAG chatbot (spoken + visual context); returns the answer, its `sources`, its audit `event_id`, and its Langfuse `trace_id` and `trace_span_id` |
+| POST | `/api/chat` | Ask a question via RAG chatbot (spoken + visual context; send `chat_id` to save it in that chat); returns the answer, its `sources`, its audit `event_id`, and its Langfuse `trace_id` and `trace_span_id` |
 | POST | `/api/chat/check` | Check an answer that is already shown against the lines it cites → `supported` / `partly` / `unsupported` / `no_sources` / `skipped`; adds the result to the answer's audit row and, given `trace_id` + `trace_span_id`, nests the check inside the answer's Langfuse trace |
 | POST | `/api/chat/feedback` | Save a viewer's 👍 (`value: 1`) or 👎 (`0`) on an answer, or take it back (`null`); given `event_id` and `trace_id`, writes it on the audit row and as the Langfuse score `user_feedback` |
+| GET | `/api/chats?video_id=` | Saved chats about one video, most recently used first (id, first question, number of questions, times) |
+| GET | `/api/chats/messages?video_id=&chat_id=` | The questions and answers of one saved chat, oldest first, with sources, answer check and vote |
 | GET | `/api/audit` | List logged events (`q`, `kind`, `video_id`, `limit`, `offset`) |
 | GET | `/api/audit/stats` | Totals, average answer time, tokens, estimated cost, events per day |
 | DELETE | `/api/audit` | Delete the whole audit history |
