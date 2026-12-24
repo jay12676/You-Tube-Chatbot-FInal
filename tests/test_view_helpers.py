@@ -51,9 +51,17 @@ def test_blocks_empty_without_pause_unless_show_all():
 
 
 def test_html_is_escaped_and_hindi_kept():
-    html = transcript_html([(0, "<script>alert(1)</script> नमस्ते")])
-    assert "<script>" not in html and "&lt;script&gt;" in html and "नमस्ते" in html
-    assert "\n\n" not in html and "\n    " not in html     # Markdown must not mangle it
+    html = transcript_html([(0, "<script>alert(1)</script> नमस्ते"), (65, "दूसरा")])
+    assert "<script>alert" not in html and "&lt;script&gt;alert" in html and "नमस्ते" in html
+    assert "data-t='0.00'" in html and "data-t='65.00'" in html and "▶ 1:05" in html
+    assert "yt_seek" in html                                # the times jump the video
+
+
+def test_timeline_times_are_clickable_and_text_is_escaped():
+    from view_helpers import timeline_html
+    html = timeline_html([{"start": 90, "label": "slide", "description": "<b>Newton</b> · न्यूटन"}])
+    assert "data-t='90.00'" in html and "▶ 1:30" in html and "yt_seek" in html
+    assert "<b>Newton</b>" not in html and "&lt;b&gt;Newton&lt;/b&gt;" in html and "न्यूटन" in html
 
 
 def test_text_download_has_timestamps_and_hindi():

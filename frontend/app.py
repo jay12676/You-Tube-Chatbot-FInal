@@ -17,7 +17,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # find view_helpers however it's launched
 from view_helpers import (
     clock, moments_up_to, transcript_blocks, transcript_html, transcript_text,
-    saved_ago, sources_html, fact_check_note, support_note, prefer_ipv4,
+    timeline_html, saved_ago, sources_html, fact_check_note, support_note, prefer_ipv4,
 )
 
 # Load .env from the frontend/ directory (same folder as this file)
@@ -459,25 +459,13 @@ def backend_clear_pause(timeout: float = 3) -> None:
 
 
 def render_visual_timeline(visual_segments: list, query: str = "") -> None:
-    """Render the searchable visual timeline as Streamlit markdown rows."""
+    """Render the searchable visual timeline; each ▶ time jumps the video there."""
     q = query.strip().lower()
-    shown = 0
-    for v in visual_segments:
-        text = f"{v.get('label', '')} {v.get('description', '')}".lower()
-        if q and q not in text:
-            continue
-        ts = format_duration(int(v.get("start", 0)))
-        label = str(v.get("label", "scene")).replace("<", "&lt;").replace(">", "&gt;")
-        desc = str(v.get("description", "")).replace("<", "&lt;").replace(">", "&gt;")
-        st.markdown(
-            f"<div style='padding:6px 0; border-bottom:1px solid #1e293b;'>"
-            f"<span style='color:#a78bfa; font-weight:600;'>⏱ {ts}</span> "
-            f"<span style='color:#38bdf8; font-size:0.8rem; text-transform:uppercase;'>{label}</span><br>"
-            f"<span style='color:#cbd5e1; font-size:0.9rem;'>{desc}</span></div>",
-            unsafe_allow_html=True,
-        )
-        shown += 1
-    if shown == 0:
+    matches = [v for v in visual_segments
+               if not q or q in f"{v.get('label', '')} {v.get('description', '')}".lower()]
+    if matches:
+        st.iframe(timeline_html(matches), height="content")
+    else:
         st.caption("No visual moments match your search." if q else "No visual content detected for this video.")
 
 
@@ -2001,7 +1989,7 @@ if st.session_state.transcript_data is not None and st.session_state.video_id:
                     f"Transcript up to your pause point ({clock(_pause)}), in "
                     "30-second paragraphs."
                 )
-            st.markdown(transcript_html(_blocks), unsafe_allow_html=True)
+            st.iframe(transcript_html(_blocks), height="content")
             _tname = re.sub(r'[\\/:*?"<>|]+', "", str(st.session_state.get("video_title") or "transcript"))
             _tname = re.sub(r"\s+", " ", _tname).strip()[:80] or "transcript"
             st.download_button(

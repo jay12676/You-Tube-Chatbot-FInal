@@ -55,23 +55,76 @@ def transcript_blocks(segments: list, pause_time: float | None = None,
     return [(start, " ".join(parts)) for start, parts in blocks]
 
 
-def transcript_html(blocks: list[tuple[float, str]]) -> str:
-    """Readable, HTML-escaped paragraphs with a timestamp each, in a scroll box.
+def _time_chip(start: float, label: str | None = None) -> str:
+    """A ▶ M:SS button that jumps the video to ``start`` (see _clickable_frame)."""
+    return (f"<button class='t' data-t='{float(start):.2f}' title='Jump the video here'>"
+            f"▶ {html_escape(label if label is not None else clock(start))}</button>")
 
-    Built without blank lines or leading spaces so Markdown leaves it alone.
+
+def _clickable_frame(body: str, css: str = "") -> str:
+    """Wrap ``body`` as a page for its own iframe whose ▶ time chips seek the video.
+
+    Clicking a chip posts a ``yt_seek`` message to every frame on the page; only
+    the video player listens and jumps to that moment. The frame also reports its
+    real height, because Streamlit sizes it from max(content, its starting height),
+    which left an empty gap under short content (if Streamlit ever changes that
+    message, the gap returns, nothing breaks).
     """
+    return (
+        "<style>"
+        "body{margin:0;font-family:'Source Sans Pro',system-ui,sans-serif;color:#cbd5e1}"
+        ".t{flex:0 0 auto;cursor:pointer;border:1px solid #4c1d95;background:#1e1b4b;color:#c4b5fd;"
+        "border-radius:6px;padding:1px 8px;font:600 12px monospace}"
+        ".t:hover{background:#4c1d95;color:#fff}"
+        f"{css}"
+        "</style>"
+        f"<div id='w' style='padding:1px 0'>{body}</div>"
+        "<script>document.querySelectorAll('.t').forEach(function(b){b.onclick=function(){"
+        "var m={type:'yt_seek',time:parseFloat(b.dataset.t)};var f=window.parent.frames;"
+        "for(var i=0;i<f.length;i++){try{f[i].postMessage(m,'*')}catch(e){}}}});"
+        "(function(){var w=document.getElementById('w');function fit(){"
+        "window.parent.postMessage({type:'streamlit:iframe:setSize',"
+        "width:Math.ceil(document.body.getBoundingClientRect().width),"
+        "height:Math.ceil(w.getBoundingClientRect().height)+4},'*')}"
+        "window.addEventListener('load',function(){setTimeout(fit,0)});"
+        "if(window.ResizeObserver){new ResizeObserver(fit).observe(w)}})();"
+        "</script>"
+    )
+
+
+def transcript_html(blocks: list[tuple[float, str]]) -> str:
+    """Readable, HTML-escaped paragraphs in a scroll box, each with a ▶ time that
+    jumps the video there. For its own iframe (st.iframe)."""
     rows = "".join(
-        "<div style='display:flex;gap:14px;padding:7px 0;border-bottom:1px solid #1e293b;'>"
-        f"<span style='flex:0 0 auto;color:#a78bfa;font-family:monospace;font-size:0.8rem;"
-        f"padding-top:3px;min-width:52px;'>{clock(start)}</span>"
-        f"<span style='color:#e2e8f0;font-size:1rem;line-height:1.7;'>{html_escape(text)}</span>"
-        "</div>"
+        f"<div class='p'>{_time_chip(start)}<span class='x'>{html_escape(text)}</span></div>"
         for start, text in blocks
     )
-    return (
-        "<div style='max-height:480px;overflow-y:auto;padding:4px 12px;"
-        "background:#0f172a;border:1px solid #1e293b;border-radius:10px;'>"
-        f"{rows}</div>"
+    return _clickable_frame(
+        f"<div class='box'>{rows}</div>",
+        ".box{max-height:480px;overflow-y:auto;padding:4px 12px;background:#0f172a;"
+        "border:1px solid #1e293b;border-radius:10px}"
+        ".p{display:flex;gap:14px;align-items:baseline;padding:7px 0;border-bottom:1px solid #1e293b}"
+        ".p:last-child{border-bottom:0}"
+        ".x{color:#e2e8f0;font-size:16px;line-height:1.7}",
+    )
+
+
+def timeline_html(moments: list) -> str:
+    """Visual-timeline rows (▶ time, kind, description), HTML-escaped, each time
+    jumping the video there. For its own iframe (st.iframe)."""
+    rows = "".join(
+        "<div class='r'>"
+        f"<div>{_time_chip(float(v.get('start', 0)))}"
+        f"<span class='k'>{html_escape(str(v.get('label', 'scene')))}</span></div>"
+        f"<div class='d'>{html_escape(str(v.get('description', '')))}</div>"
+        "</div>"
+        for v in moments
+    )
+    return _clickable_frame(
+        rows,
+        ".r{padding:6px 0;border-bottom:1px solid #1e293b}.r:last-child{border-bottom:0}"
+        ".k{color:#38bdf8;font-size:12.5px;text-transform:uppercase;margin-left:8px}"
+        ".d{color:#cbd5e1;font-size:14.5px;margin-top:3px}",
     )
 
 
@@ -103,41 +156,17 @@ def sources_html(sources: list[dict]) -> str:
     """
     rows = "".join(
         "<div class='row'>"
-        f"<button class='t' data-t='{float(s.get('start', 0)):.2f}' title='Jump the video here'>"
-        f"▶ {html_escape(str(s.get('time', clock(s.get('start', 0)))))}</button>"
+        f"{_time_chip(float(s.get('start', 0)), str(s.get('time', clock(s.get('start', 0)))))}"
         f"<span class='x{' v' if s.get('kind') == 'visual' else ''}'>"
         f"{'🖼 ' if s.get('kind') == 'visual' else ''}{html_escape(str(s.get('text', '')))}</span>"
         "</div>"
         for s in sources
     )
-    return (
-        "<style>"
-        "body{margin:0;font-family:'Source Sans Pro',system-ui,sans-serif;color:#cbd5e1}"
+    return _clickable_frame(
+        "<div class='h'>📎 Sources — click a time to jump the video there</div>" + rows,
         ".h{font-size:12px;color:#94a3b8;margin:2px 0 4px}"
         ".row{display:flex;gap:10px;align-items:baseline;padding:3px 0}"
-        ".t{flex:0 0 auto;cursor:pointer;border:1px solid #4c1d95;background:#1e1b4b;color:#c4b5fd;"
-        "border-radius:6px;padding:1px 8px;font:600 12px monospace}"
-        ".t:hover{background:#4c1d95;color:#fff}"
-        ".x{font-size:13px;line-height:1.45;color:#cbd5e1}.v{color:#7dd3fc}"
-        "</style>"
-        "<div id='w' style='padding:1px 0'>"
-        "<div class='h'>📎 Sources — click a time to jump the video there</div>"
-        f"{rows}"
-        "</div>"
-        "<script>document.querySelectorAll('.t').forEach(function(b){b.onclick=function(){"
-        "var m={type:'yt_seek',time:parseFloat(b.dataset.t)};var f=window.parent.frames;"
-        "for(var i=0;i<f.length;i++){try{f[i].postMessage(m,'*')}catch(e){}}}});"
-        # Streamlit sizes this frame from max(content, the frame's own starting height), so a
-        # short list kept an empty gap under it. Report the list's real height instead, using
-        # the message Streamlit's own size script sends (if that ever changes, the gap returns,
-        # nothing breaks).
-        "(function(){var w=document.getElementById('w');function fit(){"
-        "window.parent.postMessage({type:'streamlit:iframe:setSize',"
-        "width:Math.ceil(document.body.getBoundingClientRect().width),"
-        "height:Math.ceil(w.getBoundingClientRect().height)+4},'*')}"
-        "window.addEventListener('load',function(){setTimeout(fit,0)});"
-        "if(window.ResizeObserver){new ResizeObserver(fit).observe(w)}})();"
-        "</script>"
+        ".x{font-size:13px;line-height:1.45;color:#cbd5e1}.v{color:#7dd3fc}",
     )
 
 
